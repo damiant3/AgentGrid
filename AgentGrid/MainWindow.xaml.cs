@@ -1,0 +1,1153 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Shapes;
+using System.Windows.Threading;
+using AgentGrid.Models;
+using AgentGrid.Services;
+
+namespace AgentGrid;
+
+public partial class MainWindow : Window
+{
+    [DllImport("user32.dll")] static extern IntPtr SetParent(IntPtr child, IntPtr parent);
+    [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr hWnd, int idx, int val);
+    [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr hWnd, int idx);
+    [DllImport("user32.dll")] static extern bool MoveWindow(IntPtr h, int x, int y, int w, int ht, bool repaint);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hWnd, int cmd);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern IntPtr GetParent(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern int GetWindowTextLength(IntPtr hWnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr hWnd, char[] buf, int max);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+    [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT pt);
+    [DllImport("user32.dll")] static extern IntPtr SetFocus(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+
+    delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
+
+    const int GWL_STYLE = -16;
+    const int GWL_EXSTYLE = -20;
+    const int WS_CHILD = 0x40000000;
+    const int WS_VISIBLE = 0x10000000;
+    const int WS_CAPTION = 0x00C00000;
+    const int WS_THICKFRAME = 0x00040000;
+    const int WS_SYSMENU = 0x00080000;
+    const int WS_EX_APPWINDOW = 0x00040000;
+    const int SW_HIDE = 0;
+    const int SW_SHOW = 5;
+    const uint WM_CLOSE = 0x0010;
+
+    readonly Dictionary<string, ProjectTabState> _tabs = [];
+    string? _activeTabId;
+    readonly HashSet<IntPtr> _preExistingHwnds = [];
+
+    readonly AppConfig _appConfig;
+    readonly ProjectService _projectService;
+
+    DispatcherTimer? _dropTimer;
+    DispatcherTimer? _stateTimer;
+    DispatcherTimer? _focusTimer;
+
+    static readonly Brush HighlightBrush = MakeFrozenBrush(0x00, 0xAA, 0xFF);
+    static readonly Brush ActiveTabBrush = MakeFrozenBrush(0x33, 0x33, 0x33);
+    static readonly Brush InactiveTabBrush = MakeFrozenBrush(0x22, 0x22, 0x22);
+    static readonly Brush TabHoverBrush = MakeFrozenBrush(0x2A, 0x2A, 0x2A);
+    static Brush MakeFrozenBrush(byte r, byte g, byte b)
+    {
+        var br = new SolidColorBrush(Color.FromRgb(r, g, b));
+        br.Freeze();
+        return br;
+    }
+    static readonly Thickness HighlightThickness = new(3);
+    static readonly Thickness NormalThickness = new(2);
+
+    public MainWindow(AppConfig appConfig, ProjectService projectService)
+    {
+        _appConfig = appConfig;
+        _projectService = projectService;
+
+        InitializeComponent();
+
+        _preExistingHwnds = SnapshotVisibleWindows();
+
+        BtnLaunchAll.Click += (_, _) => LaunchAll(resume: false);
+        BtnResumeAll.Click += (_, _) => LaunchAll(resume: true);
+        BtnKillAll.Click += (_, _) => ConfirmKillAll();
+        BtnEditProject.Click += (_, _) => EditProject();
+        BtnArchivedProjects.Click += (_, _) => ShowArchivedProjects();
+
+        foreach (var projId in _appConfig.TabbedProjectIds.ToList())
+        {
+            var project = _projectService.LoadProject(projId);
+            if (project != null)
+                AddProjectTab(project);
+        }
+
+        BuildTabStrip();
+
+        if (_tabs.Count > 0)
+        {
+            var startTab = _appConfig.ActiveTabProjectId ?? _tabs.Keys.First();
+            if (_tabs.ContainsKey(startTab))
+                SwitchToTab(startTab);
+            else
+                SwitchToTab(_tabs.Keys.First());
+        }
+
+        SizeChanged += (_, _) => RelayoutAll();
+
+        _dropTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
+        _dropTimer.Tick += (_, _) => CheckForDroppedWindows();
+        _dropTimer.Start();
+
+        _stateTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        _stateTimer.Tick += (_, _) => PollAgentStates();
+        _stateTimer.Start();
+
+        _focusTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
+        _focusTimer.Tick += (_, _) => PollCursorFocus();
+        _focusTimer.Start();
+    }
+
+    // --- Tab Management ---
+
+    void AddProjectTab(ProjectConfig project)
+    {
+        var tab = new ProjectTabState(project);
+        tab.PreExistingHwnds = SnapshotVisibleWindows();
+        tab.ContentGrid = new Grid();
+        tab.ContentGrid.Visibility = Visibility.Collapsed;
+        ContentArea.Children.Add(tab.ContentGrid);
+
+        BuildGridForTab(tab);
+        EnsureSidecarDirs(tab);
+
+        _tabs[project.Id] = tab;
+    }
+
+    void RemoveProjectTab(string projectId)
+    {
+        if (!_tabs.TryGetValue(projectId, out var tab)) return;
+
+        for (int i = 0; i < tab.Slots.Count; i++)
+            KillAgent(tab, i);
+
+        ContentArea.Children.Remove(tab.ContentGrid);
+        _tabs.Remove(projectId);
+
+        _appConfig.TabbedProjectIds.Remove(projectId);
+        if (_appConfig.ActiveTabProjectId == projectId)
+            _appConfig.ActiveTabProjectId = _appConfig.TabbedProjectIds.FirstOrDefault();
+        _projectService.SaveAppConfig(_appConfig);
+
+        if (_activeTabId == projectId)
+        {
+            _activeTabId = null;
+            if (_tabs.Count > 0)
+                SwitchToTab(_tabs.Keys.First());
+            else
+                UpdateToolbar(null);
+        }
+
+        BuildTabStrip();
+    }
+
+    void SwitchToTab(string projectId)
+    {
+        if (!_tabs.TryGetValue(projectId, out var newTab)) return;
+
+        // Hide outgoing tab's windows
+        if (_activeTabId != null && _tabs.TryGetValue(_activeTabId, out var oldTab) && _activeTabId != projectId)
+        {
+            foreach (var slot in oldTab.Slots)
+                if (slot.Hwnd != IntPtr.Zero)
+                    ShowWindow(slot.Hwnd, SW_HIDE);
+            oldTab.ContentGrid.Visibility = Visibility.Collapsed;
+        }
+
+        _activeTabId = projectId;
+        newTab.ContentGrid.Visibility = Visibility.Visible;
+
+        _appConfig.ActiveTabProjectId = projectId;
+        _projectService.SaveAppConfig(_appConfig);
+
+        UpdateToolbar(newTab);
+        UpdateTabStripHighlight();
+
+        Dispatcher.InvokeAsync(() =>
+        {
+            for (int i = 0; i < newTab.Slots.Count; i++)
+            {
+                if (newTab.Slots[i].Hwnd != IntPtr.Zero)
+                {
+                    ShowWindow(newTab.Slots[i].Hwnd, SW_SHOW);
+                    RepositionSlot(newTab, i);
+                }
+            }
+        }, DispatcherPriority.Render);
+    }
+
+    void UpdateToolbar(ProjectTabState? tab)
+    {
+        TxtProjectName.Text = tab?.Project.Name ?? "";
+        Title = tab != null ? $"AgentGrid -- {tab.Project.Name}" : "AgentGrid";
+    }
+
+    // --- Tab Strip UI ---
+
+    void BuildTabStrip()
+    {
+        TabStrip.Children.Clear();
+
+        foreach (var kvp in _tabs)
+        {
+            var tab = kvp.Value;
+            var projId = kvp.Key;
+
+            var closeBtn = new Button
+            {
+                Content = "x", FontSize = 9, Padding = new Thickness(3, 0, 3, 0),
+                Margin = new Thickness(6, 0, 0, 0),
+                Background = Brushes.Transparent, Foreground = new SolidColorBrush(Color.FromRgb(0x88, 0x88, 0x88)),
+                BorderThickness = new Thickness(0), VerticalAlignment = VerticalAlignment.Center,
+                Cursor = Cursors.Hand,
+            };
+            var closeProjId = projId;
+            closeBtn.Click += (_, e) => { e.Handled = true; ArchiveTab(closeProjId); };
+
+            var label = new TextBlock
+            {
+                Text = tab.Project.Name, Foreground = Brushes.White,
+                FontSize = 12, VerticalAlignment = VerticalAlignment.Center,
+            };
+
+            var innerPanel = new StackPanel { Orientation = Orientation.Horizontal };
+            innerPanel.Children.Add(label);
+            innerPanel.Children.Add(closeBtn);
+
+            var tabBtn = new Border
+            {
+                Child = innerPanel, Padding = new Thickness(12, 6, 8, 6),
+                Margin = new Thickness(1, 2, 1, 0), Cursor = Cursors.Hand,
+                Background = projId == _activeTabId ? ActiveTabBrush : InactiveTabBrush,
+                CornerRadius = new CornerRadius(4, 4, 0, 0),
+            };
+            var switchId = projId;
+            tabBtn.MouseLeftButtonDown += (_, _) => SwitchToTab(switchId);
+            tabBtn.MouseEnter += (_, _) => { if (switchId != _activeTabId) tabBtn.Background = TabHoverBrush; };
+            tabBtn.MouseLeave += (_, _) => { tabBtn.Background = switchId == _activeTabId ? ActiveTabBrush : InactiveTabBrush; };
+
+            tab.TabButton = tabBtn;
+            TabStrip.Children.Add(tabBtn);
+        }
+
+        // "+" button to add new project
+        var addBtn = new Border
+        {
+            Child = new TextBlock { Text = "+", Foreground = new SolidColorBrush(Color.FromRgb(0x88, 0x88, 0x88)),
+                FontSize = 14, FontWeight = FontWeights.Bold, VerticalAlignment = VerticalAlignment.Center },
+            Padding = new Thickness(10, 4, 10, 4), Margin = new Thickness(2, 2, 0, 0),
+            Background = Brushes.Transparent, Cursor = Cursors.Hand,
+            CornerRadius = new CornerRadius(4, 4, 0, 0),
+        };
+        addBtn.MouseLeftButtonDown += (_, _) => AddNewProject();
+        addBtn.MouseEnter += (_, _) => addBtn.Background = TabHoverBrush;
+        addBtn.MouseLeave += (_, _) => addBtn.Background = Brushes.Transparent;
+        TabStrip.Children.Add(addBtn);
+    }
+
+    void UpdateTabStripHighlight()
+    {
+        foreach (var kvp in _tabs)
+            kvp.Value.TabButton.Background = kvp.Key == _activeTabId ? ActiveTabBrush : InactiveTabBrush;
+    }
+
+    void ArchiveTab(string projectId)
+    {
+        if (!_tabs.TryGetValue(projectId, out var tab)) return;
+
+        bool hasRunning = tab.Slots.Any(s => s.Hwnd != IntPtr.Zero);
+        if (hasRunning)
+        {
+            if (MessageBox.Show($"Archive \"{tab.Project.Name}\"? Running agents will be killed.",
+                    "Archive Project", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
+                return;
+        }
+
+        tab.Project.IsArchived = true;
+        _projectService.SaveProject(tab.Project);
+        RemoveProjectTab(projectId);
+    }
+
+    void AddNewProject()
+    {
+        var setup = new ProjectSetupWindow(_projectService, _appConfig);
+        setup.Owner = this;
+        if (setup.ShowDialog() == true && setup.ResultProject != null)
+        {
+            var project = setup.ResultProject;
+            if (!_appConfig.TabbedProjectIds.Contains(project.Id))
+                _appConfig.TabbedProjectIds.Add(project.Id);
+            _appConfig.ActiveTabProjectId = project.Id;
+            _projectService.SaveAppConfig(_appConfig);
+
+            AddProjectTab(project);
+            BuildTabStrip();
+            SwitchToTab(project.Id);
+        }
+    }
+
+    void ShowArchivedProjects()
+    {
+        var allProjects = _projectService.ListProjects();
+        var archived = allProjects.Where(p => p.IsArchived).ToList();
+
+        if (archived.Count == 0)
+        {
+            MessageBox.Show("No archived projects.", "Archived Projects",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        var listWin = new Window
+        {
+            Title = "Archived Projects", Width = 500, Height = 400,
+            Background = new SolidColorBrush(Color.FromRgb(0x1E, 0x1E, 0x1E)),
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Owner = this,
+        };
+
+        var panel = new DockPanel { Margin = new Thickness(16) };
+
+        var btnPanel = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Margin = new Thickness(0, 12, 0, 0),
+        };
+        DockPanel.SetDock(btnPanel, Dock.Bottom);
+
+        var btnUnarchive = new Button
+        {
+            Content = "Unarchive", Padding = new Thickness(16, 5, 16, 5),
+            Background = new SolidColorBrush(Color.FromRgb(0x26, 0x4F, 0x78)),
+            Foreground = Brushes.White, BorderBrush = new SolidColorBrush(Color.FromRgb(0x44, 0x44, 0x44)),
+            Margin = new Thickness(0, 0, 8, 0), FontSize = 12,
+        };
+        var btnClose = new Button
+        {
+            Content = "Close", Padding = new Thickness(16, 5, 16, 5),
+            Background = new SolidColorBrush(Color.FromRgb(0x44, 0x44, 0x44)),
+            Foreground = Brushes.White, BorderBrush = new SolidColorBrush(Color.FromRgb(0x44, 0x44, 0x44)),
+            FontSize = 12,
+        };
+        btnPanel.Children.Add(btnUnarchive);
+        btnPanel.Children.Add(btnClose);
+        panel.Children.Add(btnPanel);
+
+        var listView = new ListView
+        {
+            Background = new SolidColorBrush(Color.FromRgb(0x2D, 0x2D, 0x2D)),
+            Foreground = new SolidColorBrush(Color.FromRgb(0xEE, 0xEE, 0xEE)),
+            BorderBrush = new SolidColorBrush(Color.FromRgb(0x44, 0x44, 0x44)),
+            ItemsSource = archived,
+        };
+        var gridView = new GridView();
+        gridView.Columns.Add(new GridViewColumn
+        {
+            Header = "Name", Width = 180,
+            DisplayMemberBinding = new System.Windows.Data.Binding("Name"),
+        });
+        gridView.Columns.Add(new GridViewColumn
+        {
+            Header = "Directory", Width = 260,
+            DisplayMemberBinding = new System.Windows.Data.Binding("BaseDirectory"),
+        });
+        listView.View = gridView;
+        panel.Children.Add(listView);
+
+        btnClose.Click += (_, _) => listWin.Close();
+        btnUnarchive.Click += (_, _) =>
+        {
+            if (listView.SelectedItem is not ProjectConfig selected) return;
+            selected.IsArchived = false;
+            _projectService.SaveProject(selected);
+
+            if (!_appConfig.TabbedProjectIds.Contains(selected.Id))
+                _appConfig.TabbedProjectIds.Add(selected.Id);
+            _appConfig.ActiveTabProjectId = selected.Id;
+            _projectService.SaveAppConfig(_appConfig);
+
+            AddProjectTab(selected);
+            BuildTabStrip();
+            SwitchToTab(selected.Id);
+            listWin.Close();
+        };
+
+        listWin.Content = panel;
+        listWin.ShowDialog();
+    }
+
+    void EditProject()
+    {
+        if (_activeTabId == null || !_tabs.TryGetValue(_activeTabId, out var tab)) return;
+
+        var editor = new ProjectEditWindow(tab.Project, _appConfig, _projectService);
+        editor.Owner = this;
+        if (editor.ShowDialog() == true && editor.Saved)
+        {
+            var updated = _projectService.LoadProject(tab.Project.Id);
+            if (updated == null) return;
+
+            // Kill agents and rebuild the tab in place
+            for (int i = 0; i < tab.Slots.Count; i++)
+                KillAgent(tab, i);
+
+            _tabs.Remove(tab.Project.Id);
+            ContentArea.Children.Remove(tab.ContentGrid);
+
+            var newTab = new ProjectTabState(updated);
+            newTab.PreExistingHwnds = SnapshotVisibleWindows();
+            newTab.ContentGrid = new Grid();
+            ContentArea.Children.Add(newTab.ContentGrid);
+            BuildGridForTab(newTab);
+            EnsureSidecarDirs(newTab);
+            _tabs[updated.Id] = newTab;
+
+            BuildTabStrip();
+            SwitchToTab(updated.Id);
+        }
+    }
+
+    void EnsureSidecarDirs(ProjectTabState tab)
+    {
+        if (!string.IsNullOrEmpty(tab.Project.SidecarRoot))
+            tab.BuildQueue.EnsureSidecarDirs(tab.Project.Agents.Select(a => a.Name));
+    }
+
+    // --- Focus Polling ---
+
+    void PollCursorFocus()
+    {
+        if (_activeTabId == null || !_tabs.TryGetValue(_activeTabId, out var tab)) return;
+
+        var myHwnd = new WindowInteropHelper(this).Handle;
+        if (myHwnd == IntPtr.Zero) return;
+        var fg = GetForegroundWindow();
+        if (fg != myHwnd && !tab.OwnedHwnds.Contains(fg)) return;
+
+        if (!GetCursorPos(out var pt)) return;
+
+        try
+        {
+            var wpfPt = PointFromScreen(new Point(pt.X, pt.Y));
+            for (int i = 0; i < tab.Slots.Count; i++)
+            {
+                var frame = tab.Slots[i].Frame;
+                if (frame.ActualWidth <= 0 || frame.ActualHeight <= 0) continue;
+                var topLeft = frame.TransformToAncestor(this).Transform(new Point(0, 0));
+                var rect = new Rect(topLeft, new Size(frame.ActualWidth, frame.ActualHeight));
+                if (rect.Contains(wpfPt))
+                {
+                    FocusSlot(tab, i);
+                    return;
+                }
+            }
+        }
+        catch { }
+    }
+
+    void FocusSlot(ProjectTabState tab, int idx)
+    {
+        if (tab.FocusedSlot == idx) return;
+        int prev = tab.FocusedSlot;
+        tab.FocusedSlot = idx;
+
+        if (prev >= 0 && prev < tab.Slots.Count)
+        {
+            tab.Slots[prev].Frame.BorderBrush = tab.AccentBrushes[prev];
+            tab.Slots[prev].Frame.BorderThickness = NormalThickness;
+        }
+
+        tab.Slots[idx].Frame.BorderBrush = HighlightBrush;
+        tab.Slots[idx].Frame.BorderThickness = HighlightThickness;
+
+        if (tab.Slots[idx].Hwnd != IntPtr.Zero)
+            InputService.FocusTerminal(tab.Slots[idx].Hwnd, new WindowInteropHelper(this).Handle);
+    }
+
+    // --- State Tracking ---
+
+    void PollAgentStates()
+    {
+        foreach (var kvp in _tabs)
+        {
+            var tab = kvp.Value;
+            tab.BuildQueue.Poll();
+
+            for (int i = 0; i < tab.Slots.Count; i++)
+            {
+                var slot = tab.Slots[i];
+                var buildState = tab.BuildQueue.GetBuildState(slot.Name);
+                var sidecarStatus = tab.BuildQueue.GetAgentStatus(slot.Name);
+
+                AgentState state;
+                string? task = null;
+
+                if (slot.Hwnd == IntPtr.Zero && slot.Proc == null)
+                    state = AgentState.Idle;
+                else if (buildState is AgentState.Building or AgentState.WaitingForBuild)
+                    state = buildState;
+                else if (slot.State is AgentState.Launching or AgentState.Initializing)
+                    state = slot.State;
+                else if (sidecarStatus != null)
+                {
+                    state = sidecarStatus.State;
+                    task = sidecarStatus.Task;
+                }
+                else if (slot.Hwnd != IntPtr.Zero)
+                    state = AgentState.Working;
+                else
+                    state = slot.State;
+
+                if (state != slot.State || task != slot.TaskLabel.Text)
+                {
+                    tab.Slots[i] = slot with { State = state };
+                    slot.StatusDot.Fill = StateBrush(state);
+                    slot.TaskLabel.Text = task ?? "";
+                }
+            }
+        }
+
+        // Update build queue display for active tab
+        if (_activeTabId != null && _tabs.TryGetValue(_activeTabId, out var activeTab))
+            UpdateBuildQueueDisplay(activeTab);
+    }
+
+    void UpdateBuildQueueDisplay(ProjectTabState tab)
+    {
+        var queue = tab.BuildQueue.GetQueueOrder();
+        var builder = tab.BuildQueue.CurrentBuilder;
+
+        if (builder == null && queue.Count == 0)
+        {
+            TxtBuildQueue.Text = "idle";
+            TxtBuildQueue.Foreground = new SolidColorBrush(Color.FromRgb(0x66, 0x66, 0x66));
+            return;
+        }
+
+        var parts = new List<string>();
+        if (builder != null)
+            parts.Add($"{builder}(building)");
+        foreach (var name in queue.Where(n => n != builder))
+            parts.Add($"{name}(waiting)");
+
+        TxtBuildQueue.Text = string.Join(" -> ", parts);
+        TxtBuildQueue.Foreground = new SolidColorBrush(Color.FromRgb(0xCC, 0xCC, 0xCC));
+    }
+
+    static Brush StateBrush(AgentState state) => state switch
+    {
+        AgentState.Idle => new SolidColorBrush(Color.FromRgb(0x55, 0x55, 0x55)),
+        AgentState.Launching => new SolidColorBrush(Color.FromRgb(0xCC, 0xCC, 0x33)),
+        AgentState.Initializing => new SolidColorBrush(Color.FromRgb(0x33, 0xCC, 0xCC)),
+        AgentState.Working => new SolidColorBrush(Color.FromRgb(0x33, 0xCC, 0x33)),
+        AgentState.Building => new SolidColorBrush(Color.FromRgb(0x33, 0x77, 0xCC)),
+        AgentState.WaitingForBuild => new SolidColorBrush(Color.FromRgb(0xCC, 0x88, 0x33)),
+        AgentState.Error => new SolidColorBrush(Color.FromRgb(0xCC, 0x33, 0x33)),
+        _ => Brushes.Gray,
+    };
+
+    // --- Window Enumeration ---
+
+    HashSet<IntPtr> SnapshotVisibleWindows()
+    {
+        var set = new HashSet<IntPtr>();
+        EnumWindows((hwnd, _) => {
+            if (IsWindowVisible(hwnd)) set.Add(hwnd);
+            return true;
+        }, IntPtr.Zero);
+        return set;
+    }
+
+    IntPtr FindNewWindow(HashSet<IntPtr> before, string? matchDir = null)
+    {
+        IntPtr found = IntPtr.Zero;
+        IntPtr fallback = IntPtr.Zero;
+        EnumWindows((hwnd, _) => {
+            if (!IsWindowVisible(hwnd)) return true;
+            if (before.Contains(hwnd)) return true;
+            int len = GetWindowTextLength(hwnd);
+            if (len <= 0) return true;
+
+            if (matchDir != null)
+            {
+                var title = GetTitle(hwnd);
+                if (title.Contains(matchDir, StringComparison.OrdinalIgnoreCase) ||
+                    title.Contains(System.IO.Path.GetFileName(matchDir), StringComparison.OrdinalIgnoreCase))
+                {
+                    found = hwnd;
+                    return false;
+                }
+                fallback = hwnd;
+                return true;
+            }
+
+            found = hwnd;
+            return false;
+        }, IntPtr.Zero);
+        return found != IntPtr.Zero ? found : fallback;
+    }
+
+    static string GetTitle(IntPtr hwnd)
+    {
+        int len = GetWindowTextLength(hwnd);
+        if (len <= 0) return "";
+        var buf = new char[len + 1];
+        GetWindowText(hwnd, buf, buf.Length);
+        return new string(buf, 0, len);
+    }
+
+    void CheckForDroppedWindows()
+    {
+        var myHwnd = new WindowInteropHelper(this).Handle;
+        if (myHwnd == IntPtr.Zero) return;
+
+        var source = PresentationSource.FromVisual(this);
+        if (source == null) return;
+        var dpiX = source.CompositionTarget.TransformToDevice.M11;
+        var dpiY = source.CompositionTarget.TransformToDevice.M22;
+
+        EnumWindows((hwnd, _) => {
+            if (!IsWindowVisible(hwnd)) return true;
+            if (hwnd == myHwnd) return true;
+            if (GetParent(hwnd) != IntPtr.Zero) return true;
+
+            GetWindowThreadProcessId(hwnd, out uint pid);
+
+            // Find which tab owns this PID
+            ProjectTabState? ownerTab = null;
+            foreach (var kvp in _tabs)
+            {
+                if (kvp.Value.OwnedHwnds.Contains(hwnd)) return true;
+                if (kvp.Value.LaunchedPids.Contains(pid))
+                    ownerTab = kvp.Value;
+            }
+            if (ownerTab == null) return true;
+
+            // Only dock into active tab
+            if (_activeTabId == null || !_tabs.TryGetValue(_activeTabId, out var activeTab))
+                return true;
+            if (ownerTab != activeTab) return true;
+
+            GetWindowRect(hwnd, out var wr);
+
+            bool moved = false;
+            if (ownerTab.LastKnownPositions.TryGetValue(hwnd, out var prev))
+                moved = prev.Left != wr.Left || prev.Top != wr.Top;
+            ownerTab.LastKnownPositions[hwnd] = (wr.Left, wr.Top, wr.Right, wr.Bottom);
+            if (!moved) return true;
+
+            int cx = (wr.Left + wr.Right) / 2;
+            int cy = (wr.Top + wr.Bottom) / 2;
+
+            int quadrant = FindQuadrantAtScreenPoint(activeTab, cx, cy);
+            if (quadrant < 0) return true;
+            if (activeTab.Slots[quadrant].Hwnd != IntPtr.Zero) return true;
+
+            ShowWindow(hwnd, SW_HIDE);
+            EmbedWindow(activeTab, quadrant, hwnd);
+            return true;
+        }, IntPtr.Zero);
+    }
+
+    int FindQuadrantAtScreenPoint(ProjectTabState tab, int screenX, int screenY)
+    {
+        try
+        {
+            var wpfPt = PointFromScreen(new Point(screenX, screenY));
+            for (int i = 0; i < tab.Slots.Count; i++)
+            {
+                var host = tab.Slots[i].Host;
+                if (host.ActualWidth <= 0 || host.ActualHeight <= 0) continue;
+                var topLeft = host.TransformToAncestor(this).Transform(new Point(0, 0));
+                var rect = new Rect(topLeft, new Size(host.ActualWidth, host.ActualHeight));
+                if (rect.Contains(wpfPt)) return i;
+            }
+        }
+        catch { }
+        return -1;
+    }
+
+    // --- Grid Building ---
+
+    void BuildGridForTab(ProjectTabState tab)
+    {
+        var grid = tab.ContentGrid;
+        grid.Children.Clear();
+        grid.RowDefinitions.Clear();
+        grid.ColumnDefinitions.Clear();
+        tab.Slots.Clear();
+        tab.AccentBrushes.Clear();
+        tab.FocusedSlot = -1;
+
+        int count = Math.Min(tab.Project.AgentCount, tab.Project.Agents.Count);
+        if (count <= 0) return;
+
+        if (count == 1)
+        {
+            grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var panel = BuildAgentPanel(tab, 0);
+            Grid.SetRow(panel, 0);
+            Grid.SetColumn(panel, 0);
+            grid.Children.Add(panel);
+        }
+        else if (count == 2)
+        {
+            tab.Col0 = new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) };
+            var colSplit = new ColumnDefinition { Width = new GridLength(5) };
+            tab.Col2 = new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) };
+
+            grid.ColumnDefinitions.Add(tab.Col0);
+            grid.ColumnDefinitions.Add(colSplit);
+            grid.ColumnDefinitions.Add(tab.Col2);
+            grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+            var panel0 = BuildAgentPanel(tab, 0);
+            Grid.SetRow(panel0, 0);
+            Grid.SetColumn(panel0, 0);
+            grid.Children.Add(panel0);
+
+            var panel1 = BuildAgentPanel(tab, 1);
+            Grid.SetRow(panel1, 0);
+            Grid.SetColumn(panel1, 2);
+            grid.Children.Add(panel1);
+
+            var vSplitter = new GridSplitter
+            {
+                Width = 5, HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Stretch,
+                Background = new SolidColorBrush(Color.FromRgb(0x33, 0x33, 0x33)),
+                Cursor = Cursors.SizeWE,
+            };
+            Grid.SetColumn(vSplitter, 1);
+            grid.Children.Add(vSplitter);
+            vSplitter.DragDelta += (_, _) => RelayoutAll();
+        }
+        else
+        {
+            // 4-agent 2x2 layout
+            tab.Col0 = new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) };
+            var colSplit = new ColumnDefinition { Width = new GridLength(5) };
+            tab.Col2 = new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) };
+
+            tab.Row0 = new RowDefinition { Height = new GridLength(1, GridUnitType.Star) };
+            var rowSplit = new RowDefinition { Height = new GridLength(5) };
+            tab.Row2 = new RowDefinition { Height = new GridLength(1, GridUnitType.Star) };
+
+            grid.ColumnDefinitions.Add(tab.Col0);
+            grid.ColumnDefinitions.Add(colSplit);
+            grid.ColumnDefinitions.Add(tab.Col2);
+            grid.RowDefinitions.Add(tab.Row0);
+            grid.RowDefinitions.Add(rowSplit);
+            grid.RowDefinitions.Add(tab.Row2);
+
+            int[,] positions = { { 0, 0 }, { 0, 2 }, { 2, 0 }, { 2, 2 } };
+            for (int i = 0; i < Math.Min(count, 4); i++)
+            {
+                var panel = BuildAgentPanel(tab, i);
+                Grid.SetRow(panel, positions[i, 0]);
+                Grid.SetColumn(panel, positions[i, 1]);
+                grid.Children.Add(panel);
+            }
+
+            var vSplitter = new GridSplitter
+            {
+                Width = 5, HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Stretch,
+                Background = new SolidColorBrush(Color.FromRgb(0x33, 0x33, 0x33)),
+                Cursor = Cursors.SizeWE,
+            };
+            Grid.SetColumn(vSplitter, 1);
+            Grid.SetRowSpan(vSplitter, 3);
+            grid.Children.Add(vSplitter);
+            vSplitter.DragDelta += (_, _) => RelayoutAll();
+
+            var hSplitter = new GridSplitter
+            {
+                Height = 5, HorizontalAlignment = HorizontalAlignment.Stretch,
+                VerticalAlignment = VerticalAlignment.Center,
+                Background = new SolidColorBrush(Color.FromRgb(0x33, 0x33, 0x33)),
+                ResizeDirection = GridResizeDirection.Rows, Cursor = Cursors.SizeNS,
+            };
+            Grid.SetRow(hSplitter, 1);
+            Grid.SetColumnSpan(hSplitter, 3);
+            grid.Children.Add(hSplitter);
+            hSplitter.DragDelta += (_, _) => RelayoutAll();
+
+            var centerGrip = new Border
+            {
+                Width = 9, Height = 9,
+                Background = new SolidColorBrush(Color.FromRgb(0x55, 0x55, 0x55)),
+                CornerRadius = new CornerRadius(2), Cursor = Cursors.SizeAll,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            Grid.SetRow(centerGrip, 1);
+            Grid.SetColumn(centerGrip, 1);
+            grid.Children.Add(centerGrip);
+
+            Point? dragStart = null;
+            double startRow0 = 0, startRow2 = 0, startCol0 = 0, startCol2 = 0;
+            centerGrip.MouseLeftButtonDown += (_, e) =>
+            {
+                dragStart = e.GetPosition(grid);
+                startRow0 = tab.Row0!.ActualHeight; startRow2 = tab.Row2!.ActualHeight;
+                startCol0 = tab.Col0!.ActualWidth; startCol2 = tab.Col2!.ActualWidth;
+                centerGrip.CaptureMouse(); e.Handled = true;
+            };
+            centerGrip.MouseMove += (_, e) =>
+            {
+                if (dragStart == null) return;
+                var pos = e.GetPosition(grid);
+                double dx = pos.X - dragStart.Value.X, dy = pos.Y - dragStart.Value.Y;
+                tab.Col0!.Width = new GridLength(Math.Max(50, startCol0 + dx), GridUnitType.Star);
+                tab.Col2!.Width = new GridLength(Math.Max(50, startCol2 - dx), GridUnitType.Star);
+                tab.Row0!.Height = new GridLength(Math.Max(50, startRow0 + dy), GridUnitType.Star);
+                tab.Row2!.Height = new GridLength(Math.Max(50, startRow2 - dy), GridUnitType.Star);
+                RelayoutAll();
+            };
+            centerGrip.MouseLeftButtonUp += (_, _) => { dragStart = null; centerGrip.ReleaseMouseCapture(); };
+        }
+    }
+
+    Border BuildAgentPanel(ProjectTabState tab, int idx)
+    {
+        var agentCfg = tab.Project.Agents[idx];
+        var color = ParseColor(agentCfg.AccentColor);
+        var name = agentCfg.Name;
+        var dir = agentCfg.WorkDir;
+
+        var header = new DockPanel { Background = new SolidColorBrush(color), Height = 32 };
+
+        var statusDot = new Ellipse
+        {
+            Width = 10, Height = 10,
+            Fill = StateBrush(AgentState.Idle),
+            Margin = new Thickness(8, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        DockPanel.SetDock(statusDot, Dock.Left);
+        header.Children.Add(statusDot);
+
+        var label = new TextBlock
+        {
+            Text = $"  {name.ToUpper()}  --  {dir}",
+            Foreground = Brushes.White, FontWeight = FontWeights.Bold,
+            FontSize = 13, VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(4, 0, 0, 0),
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        };
+        DockPanel.SetDock(label, Dock.Left);
+        header.Children.Add(label);
+
+        var taskLabel = new TextBlock
+        {
+            Text = "",
+            Foreground = new SolidColorBrush(Color.FromRgb(0xAA, 0xAA, 0xAA)),
+            FontSize = 11, FontStyle = FontStyles.Italic,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(8, 0, 0, 0),
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        };
+        DockPanel.SetDock(taskLabel, Dock.Left);
+        header.Children.Add(taskLabel);
+
+        var btnPanel = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+        };
+
+        var btnInit = MakeBtn("Init", Color.FromRgb(0x2A, 0x6A, 0x6A));
+        var capturedTab = tab;
+        var capturedIdx = idx;
+        btnInit.Click += (_, _) => SendTextToAgent(capturedTab, capturedIdx,
+            capturedTab.Project.Agents[capturedIdx].InitPromptOverride ?? capturedTab.Project.InitPromptTemplate);
+        btnPanel.Children.Add(btnInit);
+
+        var buttons = tab.Project.PluginButtons.Count > 0
+            ? tab.Project.PluginButtons
+            : ProjectConfig.DefaultPluginButtons;
+        foreach (var pb in buttons)
+        {
+            var btnColor = ParseColor(pb.Color);
+            var btn = MakeBtn(pb.Label, btnColor);
+            var command = pb.Command;
+            btn.Click += (_, _) => SendTextToAgent(capturedTab, capturedIdx, command);
+            btnPanel.Children.Add(btn);
+        }
+
+        btnPanel.Children.Add(MakeSeparator());
+
+        var btnLaunch = MakeBtn("Launch", color);
+        var btnResume = MakeBtn("Resume (-r)", color);
+        var btnKill = MakeBtn("Kill", Color.FromRgb(0x8B, 0x00, 0x00));
+        btnPanel.Children.Add(btnLaunch);
+        btnPanel.Children.Add(btnResume);
+        btnPanel.Children.Add(btnKill);
+        DockPanel.SetDock(btnPanel, Dock.Right);
+        header.Children.Add(btnPanel);
+
+        var hostBorder = new Border
+        {
+            Background = new SolidColorBrush(Color.FromRgb(0x0C, 0x0C, 0x0C)),
+        };
+
+        var innerGrid = new Grid();
+        innerGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        innerGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        Grid.SetRow(header, 0);
+        Grid.SetRow(hostBorder, 1);
+        innerGrid.Children.Add(header);
+        innerGrid.Children.Add(hostBorder);
+
+        var accentBrush = new SolidColorBrush(color);
+        accentBrush.Freeze();
+        tab.AccentBrushes.Add(accentBrush);
+
+        var frame = new Border
+        {
+            BorderBrush = accentBrush,
+            BorderThickness = NormalThickness, Margin = new Thickness(2),
+            Background = new SolidColorBrush(Color.FromRgb(0x0C, 0x0C, 0x0C)),
+            Child = innerGrid,
+        };
+
+        var slot = new AgentSlot(name, dir, color, hostBorder, frame, null, IntPtr.Zero,
+            statusDot, taskLabel, AgentState.Idle);
+        tab.Slots.Add(slot);
+
+        btnLaunch.Click += (_, _) => LaunchAgent(capturedTab, capturedIdx, resume: false);
+        btnResume.Click += (_, _) => LaunchAgent(capturedTab, capturedIdx, resume: true);
+        btnKill.Click += (_, _) => ConfirmKillAgent(capturedTab, capturedIdx);
+
+        return frame;
+    }
+
+    static Border MakeSeparator() => new Border
+    {
+        Width = 1, Background = new SolidColorBrush(Color.FromRgb(0x55, 0x55, 0x55)),
+        Margin = new Thickness(4, 4, 4, 4),
+    };
+
+    void SendTextToAgent(ProjectTabState tab, int idx, string text)
+    {
+        var slot = tab.Slots[idx];
+        if (slot.Hwnd == IntPtr.Zero) return;
+        var parentHwnd = new WindowInteropHelper(this).Handle;
+        _ = InputService.SendText(slot.Hwnd, parentHwnd, text);
+    }
+
+    Button MakeBtn(string text, Color bg) => new Button
+    {
+        Content = text, Margin = new Thickness(2), Padding = new Thickness(10, 2, 10, 2),
+        Background = new SolidColorBrush(Color.FromArgb(0xCC, bg.R, bg.G, bg.B)),
+        Foreground = Brushes.White, BorderBrush = new SolidColorBrush(Color.FromRgb(0x66, 0x66, 0x66)),
+        FontSize = 11, VerticalAlignment = VerticalAlignment.Center,
+    };
+
+    // --- Agent Lifecycle ---
+
+    async void LaunchAll(bool resume)
+    {
+        if (_activeTabId == null || !_tabs.TryGetValue(_activeTabId, out var tab)) return;
+        for (int i = 0; i < tab.Slots.Count; i++)
+        {
+            LaunchAgent(tab, i, resume);
+            await System.Threading.Tasks.Task.Delay(800);
+        }
+    }
+
+    void ConfirmKillAll()
+    {
+        if (_activeTabId == null || !_tabs.TryGetValue(_activeTabId, out var tab)) return;
+        bool any = tab.Slots.Any(s => s.Hwnd != IntPtr.Zero);
+        if (!any) return;
+        if (MessageBox.Show("Kill ALL running agents?", "Confirm Kill All",
+                MessageBoxButton.YesNo, MessageBoxImage.Warning) == MessageBoxResult.Yes)
+            for (int i = 0; i < tab.Slots.Count; i++) KillAgent(tab, i);
+    }
+
+    void LaunchAgent(ProjectTabState tab, int idx, bool resume)
+    {
+        KillAgent(tab, idx);
+        var slot = tab.Slots[idx];
+        var model = _appConfig.ClaudeModel;
+        var args = resume
+            ? $"--dangerously-skip-permissions --model {model} -r"
+            : $"--dangerously-skip-permissions --model {model}";
+
+        tab.Slots[idx] = slot with { State = AgentState.Launching };
+        slot.StatusDot.Fill = StateBrush(AgentState.Launching);
+
+        var before = SnapshotVisibleWindows();
+
+        var psi = new ProcessStartInfo("wt.exe")
+        {
+            Arguments = $"-w -1 -d \"{slot.WorkDir}\" -- pwsh -NoExit -Command \"claude {args}\"",
+            UseShellExecute = false,
+        };
+
+        try
+        {
+            var proc = Process.Start(psi);
+            tab.Slots[idx] = tab.Slots[idx] with { Proc = proc };
+
+            var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
+            int attempts = 0;
+
+            var workDir = slot.WorkDir;
+            timer.Tick += (_, _) =>
+            {
+                attempts++;
+                if (attempts > 75) { timer.Stop(); return; }
+
+                var hwnd = FindNewWindow(before, workDir);
+                if (hwnd == IntPtr.Zero) return;
+
+                timer.Stop();
+                GetWindowThreadProcessId(hwnd, out uint termPid);
+                if (termPid != 0) tab.LaunchedPids.Add(termPid);
+                before.Add(hwnd);
+                ShowWindow(hwnd, SW_HIDE);
+                EmbedWindow(tab, idx, hwnd);
+            };
+            timer.Start();
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"Failed to launch {slot.Name}: {ex.Message}",
+                "Launch Error", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    void EmbedWindow(ProjectTabState tab, int idx, IntPtr hwnd)
+    {
+        var parentHwnd = new WindowInteropHelper(this).Handle;
+
+        int style = GetWindowLong(hwnd, GWL_STYLE);
+        style &= ~(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU);
+        style |= WS_CHILD | WS_VISIBLE;
+        SetWindowLong(hwnd, GWL_STYLE, style);
+
+        int exStyle = GetWindowLong(hwnd, GWL_EXSTYLE);
+        exStyle &= ~WS_EX_APPWINDOW;
+        SetWindowLong(hwnd, GWL_EXSTYLE, exStyle);
+
+        SetParent(hwnd, parentHwnd);
+        ShowWindow(hwnd, SW_SHOW);
+
+        tab.OwnedHwnds.Add(hwnd);
+        tab.Slots[idx] = tab.Slots[idx] with { Hwnd = hwnd };
+        RepositionSlot(tab, idx);
+    }
+
+    void RepositionSlot(ProjectTabState tab, int idx)
+    {
+        var slot = tab.Slots[idx];
+        if (slot.Hwnd == IntPtr.Zero) return;
+        var host = slot.Host;
+        if (host.ActualWidth <= 0 || host.ActualHeight <= 0) return;
+
+        var source = PresentationSource.FromVisual(this);
+        if (source == null) return;
+        var dpiX = source.CompositionTarget.TransformToDevice.M11;
+        var dpiY = source.CompositionTarget.TransformToDevice.M22;
+
+        var p = host.TransformToAncestor(this).Transform(new Point(0, 0));
+        MoveWindow(slot.Hwnd,
+            (int)(p.X * dpiX), (int)(p.Y * dpiY),
+            (int)(host.ActualWidth * dpiX), (int)(host.ActualHeight * dpiY),
+            true);
+    }
+
+    void RelayoutAll()
+    {
+        if (_activeTabId == null || !_tabs.TryGetValue(_activeTabId, out var tab)) return;
+        Dispatcher.InvokeAsync(() =>
+        {
+            for (int i = 0; i < tab.Slots.Count; i++) RepositionSlot(tab, i);
+        }, DispatcherPriority.Render);
+    }
+
+    void ConfirmKillAgent(ProjectTabState tab, int idx)
+    {
+        var slot = tab.Slots[idx];
+        if (slot.Hwnd == IntPtr.Zero) return;
+        if (MessageBox.Show($"Kill agent {slot.Name.ToUpper()}?", "Confirm Kill",
+                MessageBoxButton.YesNo, MessageBoxImage.Warning) == MessageBoxResult.Yes)
+            KillAgent(tab, idx);
+    }
+
+    void KillAgent(ProjectTabState tab, int idx)
+    {
+        var slot = tab.Slots[idx];
+
+        if (slot.Hwnd != IntPtr.Zero)
+        {
+            int style = GetWindowLong(slot.Hwnd, GWL_STYLE);
+            style &= ~WS_CHILD;
+            SetWindowLong(slot.Hwnd, GWL_STYLE, style);
+            SetParent(slot.Hwnd, IntPtr.Zero);
+            tab.OwnedHwnds.Remove(slot.Hwnd);
+
+            PostMessage(slot.Hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+        }
+
+        if (slot.Proc != null)
+        {
+            try { if (!slot.Proc.HasExited) slot.Proc.Kill(true); } catch { }
+        }
+
+        tab.BuildQueue.RemoveAgent(slot.Name);
+        tab.Slots[idx] = slot with { Proc = null, Hwnd = IntPtr.Zero, State = AgentState.Idle };
+        slot.StatusDot.Fill = StateBrush(AgentState.Idle);
+        slot.TaskLabel.Text = "";
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        _dropTimer?.Stop();
+        _stateTimer?.Stop();
+        _focusTimer?.Stop();
+        foreach (var kvp in _tabs)
+            for (int i = 0; i < kvp.Value.Slots.Count; i++)
+                KillAgent(kvp.Value, i);
+        base.OnClosed(e);
+    }
+
+    // --- Helpers ---
+
+    static Color ParseColor(string hex)
+    {
+        try { return (Color)ColorConverter.ConvertFromString(hex); }
+        catch { return Color.FromRgb(0x26, 0x4F, 0x78); }
+    }
+}

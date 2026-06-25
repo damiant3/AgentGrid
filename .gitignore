@@ -1,0 +1,25 @@
+# Build output
+bin/
+obj/
+publish/
+
+# IDE / editor
+.vs/
+*.user
+*.suo
+*.sln.docstates
+
+# OS
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Perforce
+.p4config
+.p4ignore
+
+# AgentGrid shelf (local backup)
+.shelf/
+
+# PDFs and other non-source files in root
+*.pdf
