@@ -54,6 +54,7 @@ public partial class MainWindow : Window
     readonly Dictionary<string, ProjectTabState> _tabs = [];
     string? _activeTabId;
     readonly HashSet<IntPtr> _preExistingHwnds = [];
+    bool _loadingToolbar;
 
     readonly AppConfig _appConfig;
     readonly ProjectService _projectService;
@@ -89,6 +90,11 @@ public partial class MainWindow : Window
         BtnKillAll.Click += (_, _) => ConfirmKillAll();
         BtnEditProject.Click += (_, _) => EditProject();
         BtnArchivedProjects.Click += (_, _) => ShowArchivedProjects();
+
+        foreach (var m in ProjectConfig.KnownModels)
+            CmbModel.Items.Add(m);
+        CmbModel.SelectionChanged += (_, _) => ApplyModelOverride();
+        CmbModel.LostFocus += (_, _) => ApplyModelOverride();
 
         foreach (var projId in _appConfig.TabbedProjectIds.ToList())
         {
@@ -128,6 +134,7 @@ public partial class MainWindow : Window
     void AddProjectTab(ProjectConfig project)
     {
         var tab = new ProjectTabState(project);
+        tab.BuildQueue.PostToAgent = (agentName, message) => PostToAgentTerminal(tab, agentName, message);
         tab.PreExistingHwnds = SnapshotVisibleWindows();
         tab.ContentGrid = new Grid();
         tab.ContentGrid.Visibility = Visibility.Collapsed;
@@ -205,6 +212,44 @@ public partial class MainWindow : Window
     {
         TxtProjectName.Text = tab?.Project.Name ?? "";
         Title = tab != null ? $"AgentGrid -- {tab.Project.Name}" : "AgentGrid";
+
+        _loadingToolbar = true;
+        CmbModel.Text = EffectiveProjectModel(tab);
+        CmbModel.IsEnabled = tab != null;
+        _loadingToolbar = false;
+    }
+
+    // The project default model shown in the toolbar. Empty project model
+    // falls back to the app-level default so the box is never blank.
+    string EffectiveProjectModel(ProjectTabState? tab)
+    {
+        if (tab == null) return "";
+        return string.IsNullOrWhiteSpace(tab.Project.ClaudeModel)
+            ? _appConfig.ClaudeModel
+            : tab.Project.ClaudeModel;
+    }
+
+    // Toolbar override: sets the active project's default model. Applies to
+    // future launches only -- running terminals are left untouched.
+    void ApplyModelOverride()
+    {
+        if (_loadingToolbar) return;
+        if (_activeTabId == null || !_tabs.TryGetValue(_activeTabId, out var tab)) return;
+
+        var model = CmbModel.Text.Trim();
+        if (model == EffectiveProjectModel(tab)) return;
+
+        tab.Project.ClaudeModel = model;
+        _projectService.SaveProject(tab.Project);
+    }
+
+    // Model resolution: agent override -> project default -> app default.
+    string ResolveModel(ProjectTabState tab, int idx)
+    {
+        var agent = tab.Project.Agents[idx];
+        if (!string.IsNullOrWhiteSpace(agent.Model)) return agent.Model!.Trim();
+        if (!string.IsNullOrWhiteSpace(tab.Project.ClaudeModel)) return tab.Project.ClaudeModel.Trim();
+        return _appConfig.ClaudeModel;
     }
 
     // --- Tab Strip UI ---
@@ -406,37 +451,66 @@ public partial class MainWindow : Window
     {
         if (_activeTabId == null || !_tabs.TryGetValue(_activeTabId, out var tab)) return;
 
+        // The editor mutates tab.Project in place and saves it to disk, so the
+        // config is already live once the dialog closes.
         var editor = new ProjectEditWindow(tab.Project, _appConfig, _projectService);
         editor.Owner = this;
         if (editor.ShowDialog() == true && editor.Saved)
         {
-            var updated = _projectService.LoadProject(tab.Project.Id);
-            if (updated == null) return;
-
-            // Kill agents and rebuild the tab in place
-            for (int i = 0; i < tab.Slots.Count; i++)
-                KillAgent(tab, i);
-
-            _tabs.Remove(tab.Project.Id);
-            ContentArea.Children.Remove(tab.ContentGrid);
-
-            var newTab = new ProjectTabState(updated);
-            newTab.PreExistingHwnds = SnapshotVisibleWindows();
-            newTab.ContentGrid = new Grid();
-            ContentArea.Children.Add(newTab.ContentGrid);
-            BuildGridForTab(newTab);
-            EnsureSidecarDirs(newTab);
-            _tabs[updated.Id] = newTab;
-
+            RefreshTabPreservingAgents(tab);
             BuildTabStrip();
-            SwitchToTab(updated.Id);
+            UpdateToolbar(tab);
         }
+    }
+
+    // Rebuild a tab's grid to pick up edited names/colors/dirs/plugin buttons
+    // WITHOUT tearing down running terminals. The embedded terminal windows stay
+    // parented to this window throughout; we just carry their handles into the
+    // freshly built slots and reposition them. Agent count is fixed after
+    // creation, so slot indices map 1:1 across the rebuild.
+    void RefreshTabPreservingAgents(ProjectTabState tab)
+    {
+        var live = new (IntPtr Hwnd, Process? Proc, AgentState State)[tab.Slots.Count];
+        for (int i = 0; i < tab.Slots.Count; i++)
+            live[i] = (tab.Slots[i].Hwnd, tab.Slots[i].Proc, tab.Slots[i].State);
+
+        BuildGridForTab(tab);
+        EnsureSidecarDirs(tab);
+
+        for (int i = 0; i < tab.Slots.Count && i < live.Length; i++)
+        {
+            if (live[i].Hwnd == IntPtr.Zero) continue;
+            tab.Slots[i] = tab.Slots[i] with
+            {
+                Hwnd = live[i].Hwnd, Proc = live[i].Proc, State = live[i].State,
+            };
+            tab.Slots[i].StatusDot.Fill = StateBrush(live[i].State);
+        }
+
+        Dispatcher.InvokeAsync(() =>
+        {
+            for (int i = 0; i < tab.Slots.Count; i++)
+            {
+                if (tab.Slots[i].Hwnd == IntPtr.Zero) continue;
+                ShowWindow(tab.Slots[i].Hwnd, SW_SHOW);
+                RepositionSlot(tab, i);
+            }
+        }, DispatcherPriority.Render);
     }
 
     void EnsureSidecarDirs(ProjectTabState tab)
     {
-        if (!string.IsNullOrEmpty(tab.Project.SidecarRoot))
-            tab.BuildQueue.EnsureSidecarDirs(tab.Project.Agents.Select(a => a.Name));
+        tab.BuildQueue.EnsureSidecarDirs();
+    }
+
+    // Coordination messages land in the agent's Claude prompt. Dropped if the
+    // terminal isn't running -- the grant file in the sidecar dir is the
+    // durable half of the notification.
+    void PostToAgentTerminal(ProjectTabState tab, string agentName, string message)
+    {
+        var idx = tab.Slots.FindIndex(s => s.Name == agentName);
+        if (idx < 0) return;
+        SendTextToAgent(tab, idx, message);
     }
 
     // --- Focus Polling ---
@@ -999,7 +1073,7 @@ public partial class MainWindow : Window
     {
         KillAgent(tab, idx);
         var slot = tab.Slots[idx];
-        var model = _appConfig.ClaudeModel;
+        var model = ResolveModel(tab, idx);
         var args = resume
             ? $"--dangerously-skip-permissions --model {model} -r"
             : $"--dangerously-skip-permissions --model {model}";

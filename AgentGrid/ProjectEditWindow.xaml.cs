@@ -20,6 +20,7 @@ public partial class ProjectEditWindow : Window
     readonly List<TextBox> _agentNames = [];
     readonly List<TextBox> _agentDirs = [];
     readonly List<ComboBox> _agentColors = [];
+    readonly List<ComboBox> _agentModels = [];
     readonly List<TextBox> _agentPrompts = [];
 
     record PluginRow(TextBox Label, TextBox Command, ComboBox Color, Button Remove);
@@ -46,7 +47,14 @@ public partial class ProjectEditWindow : Window
         TxtName.Text = project.Name;
         TxtBaseDir.Text = project.BaseDirectory;
         TxtSourceUrl.Text = string.IsNullOrEmpty(project.SourceUrl) ? "(manual setup)" : project.SourceUrl;
-        TxtModel.Text = appConfig.ClaudeModel;
+        TxtP4MainPath.Text = project.P4MainPath;
+
+        foreach (var m in ProjectConfig.KnownModels)
+            CmbModel.Items.Add(m);
+        CmbModel.Text = string.IsNullOrWhiteSpace(project.ClaudeModel)
+            ? appConfig.ClaudeModel
+            : project.ClaudeModel;
+
         TxtInitPrompt.Text = project.InitPromptTemplate;
 
         BuildAgentRows();
@@ -78,8 +86,12 @@ public partial class ProjectEditWindow : Window
         Grid.SetRow(hdrDir, 0); Grid.SetColumn(hdrDir, 2);
         AgentEditGrid.Children.Add(hdrDir);
 
+        var hdrModel = new TextBlock { Text = "Model", Foreground = new SolidColorBrush(Color.FromRgb(0x88, 0x88, 0x88)), Margin = new Thickness(4, 0, 0, 4) };
+        Grid.SetRow(hdrModel, 0); Grid.SetColumn(hdrModel, 3);
+        AgentEditGrid.Children.Add(hdrModel);
+
         var hdrColor = new TextBlock { Text = "Color", Foreground = new SolidColorBrush(Color.FromRgb(0x88, 0x88, 0x88)), Margin = new Thickness(4, 0, 0, 4) };
-        Grid.SetRow(hdrColor, 0); Grid.SetColumn(hdrColor, 3);
+        Grid.SetRow(hdrColor, 0); Grid.SetColumn(hdrColor, 4);
         AgentEditGrid.Children.Add(hdrColor);
 
         for (int i = 0; i < count && i < _project.Agents.Count; i++)
@@ -133,9 +145,25 @@ public partial class ProjectEditWindow : Window
             AgentEditGrid.Children.Add(dirPanel);
             _agentDirs.Add(dirBox);
 
+            var modelCombo = new ComboBox
+            {
+                IsEditable = true, Margin = new Thickness(4, 2, 0, 2), FontSize = 11,
+                Background = new SolidColorBrush(Color.FromRgb(0x2D, 0x2D, 0x2D)),
+                Foreground = new SolidColorBrush(Color.FromRgb(0xEE, 0xEE, 0xEE)),
+                BorderBrush = new SolidColorBrush(Color.FromRgb(0x44, 0x44, 0x44)),
+            };
+            modelCombo.Items.Add("");
+            foreach (var m in ProjectConfig.KnownModels)
+                modelCombo.Items.Add(m);
+            modelCombo.Text = agent.Model ?? "";
+            Grid.SetRow(modelCombo, row);
+            Grid.SetColumn(modelCombo, 3);
+            AgentEditGrid.Children.Add(modelCombo);
+            _agentModels.Add(modelCombo);
+
             var colorCombo = BuildColorCombo(agent.AccentColor);
             Grid.SetRow(colorCombo, row);
-            Grid.SetColumn(colorCombo, 3);
+            Grid.SetColumn(colorCombo, 4);
             AgentEditGrid.Children.Add(colorCombo);
             _agentColors.Add(colorCombo);
         }
@@ -274,8 +302,13 @@ public partial class ProjectEditWindow : Window
     {
         _project.Name = TxtName.Text.Trim();
         _project.InitPromptTemplate = TxtInitPrompt.Text;
+        _project.P4MainPath = TxtP4MainPath.Text.Trim();
 
-        _appConfig.ClaudeModel = TxtModel.Text.Trim();
+        var projectModel = CmbModel.Text.Trim();
+        // Store blank if it just matches the app default, so the project keeps
+        // inheriting future app-default changes.
+        _project.ClaudeModel =
+            projectModel == _appConfig.ClaudeModel ? "" : projectModel;
 
         int count = _project.AgentCount;
         for (int i = 0; i < count && i < _agentNames.Count; i++)
@@ -285,6 +318,12 @@ public partial class ProjectEditWindow : Window
 
             if (_agentColors[i].SelectedItem is ComboBoxItem ci && ci.Tag is string tag)
                 _project.Agents[i].AccentColor = tag;
+
+            if (i < _agentModels.Count)
+            {
+                var agentModel = _agentModels[i].Text.Trim();
+                _project.Agents[i].Model = string.IsNullOrEmpty(agentModel) ? null : agentModel;
+            }
 
             if (i < _agentPrompts.Count)
             {
@@ -305,7 +344,6 @@ public partial class ProjectEditWindow : Window
         }
 
         _projectService.SaveProject(_project);
-        _projectService.SaveAppConfig(_appConfig);
 
         Saved = true;
         DialogResult = true;

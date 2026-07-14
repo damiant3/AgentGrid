@@ -39,17 +39,25 @@
             <TextBox x:Name="TxtSourceUrl" Margin="0,0,0,12" IsReadOnly="True"
                      Foreground="#999"/>
 
-            <TextBlock Text="Claude Model" FontWeight="Bold" Margin="0,0,0,4"/>
-            <TextBox x:Name="TxtModel" Margin="0,0,0,12"/>
+            <TextBlock Text="Perforce Main Path (build coordination)" FontWeight="Bold" Margin="0,0,0,4"/>
+            <TextBlock Text="Depot path the fleet submits to, e.g. //Codex/main/... Used to check the head CL when granting build tokens. Blank disables Perforce checks."
+                       Foreground="#888" FontSize="11" Margin="0,0,0,4" TextWrapping="Wrap"/>
+            <TextBox x:Name="TxtP4MainPath" Margin="0,0,0,12"/>
+
+            <TextBlock Text="Project Model (default for all agents)" FontWeight="Bold" Margin="0,0,0,4"/>
+            <ComboBox x:Name="CmbModel" IsEditable="True" Margin="0,0,0,12"/>
 
             <TextBlock Text="Agents" FontWeight="Bold" FontSize="14" Margin="0,4,0,8"/>
+            <TextBlock Text="Leave an agent's Model blank to inherit the project model above."
+                       Foreground="#888" FontSize="11" Margin="0,0,0,4"/>
 
             <Grid x:Name="AgentEditGrid" Margin="0,0,0,12">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="30"/>
-                    <ColumnDefinition Width="100"/>
+                    <ColumnDefinition Width="90"/>
                     <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="80"/>
+                    <ColumnDefinition Width="150"/>
+                    <ColumnDefinition Width="70"/>
                 </Grid.ColumnDefinitions>
             </Grid>
 

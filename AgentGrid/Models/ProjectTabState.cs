@@ -35,6 +35,6 @@ class ProjectTabState
     public ProjectTabState(ProjectConfig project)
     {
         Project = project;
-        BuildQueue = new BuildQueueService(project.SidecarRoot);
+        BuildQueue = new BuildQueueService(project);
     }
 }

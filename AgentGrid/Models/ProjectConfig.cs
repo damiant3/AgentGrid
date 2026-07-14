@@ -11,7 +11,7 @@ public class AppConfig
     public string? ActiveTabProjectId { get; set; }
     public List<string> RecentProjectIds { get; set; } = [];
     public string DefaultBaseDirectory { get; set; } = "";
-    public string ClaudeModel { get; set; } = "claude-sonnet-4-6";
+    public string ClaudeModel { get; set; } = "claude-sonnet-5";
 }
 
 public class ProjectConfig
@@ -27,6 +27,27 @@ public class ProjectConfig
     public bool IsArchived { get; set; }
     public List<AgentConfig> Agents { get; set; } = [];
     public List<PluginButton> PluginButtons { get; set; } = [];
+
+    // Project-level model. Empty means inherit AppConfig.ClaudeModel.
+    // Individual agents can override this via AgentConfig.Model.
+    public string ClaudeModel { get; set; } = "";
+
+    // Depot path of the integration target the fleet races to, e.g.
+    // "//Codex/main/...". Drives the coordination service's head-CL checks
+    // when granting build tokens. Empty disables Perforce checks (the
+    // queue still serializes builds).
+    public string P4MainPath { get; set; } = "";
+
+    // Models offered in the model pickers; the field stays free-text editable.
+    public static readonly string[] KnownModels =
+    [
+        "claude-opus-4-8[1m]",
+        "claude-opus-4-8",
+        "claude-fable-5",
+        "claude-sonnet-5",
+        "claude-haiku-4-5-20251001",
+        "claude-opus-4-6[1m]",
+    ];
 
     public const string DefaultInitPrompt =
         "Hello! Please read CLAUDE.md, check your memory for handoff instructions, " +
@@ -56,6 +77,9 @@ public class AgentConfig
     public string AccentColor { get; set; } = "#264F78";
     public WorkspaceStrategy? StrategyOverride { get; set; }
     public string? InitPromptOverride { get; set; }
+
+    // Null/empty means inherit the project (or app) model.
+    public string? Model { get; set; }
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter))]
@@ -66,4 +90,12 @@ public class AgentStatus
     public AgentState State { get; set; } = AgentState.Idle;
     public string? Task { get; set; }
     public DateTime? Timestamp { get; set; }
+}
+
+// Body of a sidecar build-request file. An empty file is the legacy form
+// (queued with no Perforce verification). See docs/Agents/CoordinationProtocol.md.
+public class BuildRequest
+{
+    public int? Cl { get; set; }
+    public string? Note { get; set; }
 }
