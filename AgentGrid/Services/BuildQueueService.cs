@@ -340,6 +340,26 @@ class BuildQueueService
 
     public string? CurrentBuilder => _currentBuilder;
 
+    // Human-initiated cancel from the UI: dequeue a waiting request or
+    // revoke a held token WITHOUT killing the agent's terminal, and tell
+    // the agent why. KillAgent uses RemoveAgent directly (no message --
+    // the terminal is going away).
+    public void CancelAgent(string agentName)
+    {
+        bool wasBuilder = _currentBuilder == agentName;
+        bool wasQueued = _queue.Any(r => r.Agent == agentName);
+        if (!wasBuilder && !wasQueued) return;
+
+        RemoveAgent(agentName);
+
+        PostToAgent?.Invoke(agentName, wasBuilder
+            ? "[AgentGrid coordinator] REVOKED: the human released your build token. " +
+              "Stop the gate dance NOW -- no build, no submit. Shelve your work, " +
+              "and drop a new build-request when the CL is actually ready."
+            : "[AgentGrid coordinator] CANCELLED: the human removed your queued build " +
+              "request. Do not run gates or submit. Drop a new build-request when ready.");
+    }
+
     public void RemoveAgent(string agentName)
     {
         if (_currentBuilder == agentName)

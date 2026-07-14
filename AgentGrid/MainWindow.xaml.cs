@@ -579,6 +579,11 @@ public partial class MainWindow : Window
                 var buildState = tab.BuildQueue.GetBuildState(slot.Name);
                 var sidecarStatus = tab.BuildQueue.GetAgentStatus(slot.Name);
 
+                var cancelVis = buildState is AgentState.Building or AgentState.WaitingForBuild
+                    ? Visibility.Visible : Visibility.Collapsed;
+                if (slot.CancelBuildBtn.Visibility != cancelVis)
+                    slot.CancelBuildBtn.Visibility = cancelVis;
+
                 AgentState state;
                 string? task = null;
 
@@ -978,6 +983,13 @@ public partial class MainWindow : Window
             btnPanel.Children.Add(btn);
         }
 
+        // Visible only while this agent is queued or holding the build token;
+        // cancels/revokes without touching the terminal.
+        var btnCancelBuild = MakeBtn("Cancel Build", Color.FromRgb(0xB8, 0x6A, 0x00));
+        btnCancelBuild.Visibility = Visibility.Collapsed;
+        btnCancelBuild.Click += (_, _) => ConfirmCancelBuild(capturedTab, capturedIdx);
+        btnPanel.Children.Add(btnCancelBuild);
+
         btnPanel.Children.Add(MakeSeparator());
 
         var btnLaunch = MakeBtn("Launch", color);
@@ -1015,7 +1027,7 @@ public partial class MainWindow : Window
         };
 
         var slot = new AgentSlot(name, dir, color, hostBorder, frame, null, IntPtr.Zero,
-            statusDot, taskLabel, AgentState.Idle);
+            statusDot, taskLabel, btnCancelBuild, AgentState.Idle);
         tab.Slots.Add(slot);
 
         btnLaunch.Click += (_, _) => LaunchAgent(capturedTab, capturedIdx, resume: false);
@@ -1169,6 +1181,16 @@ public partial class MainWindow : Window
         {
             for (int i = 0; i < tab.Slots.Count; i++) RepositionSlot(tab, i);
         }, DispatcherPriority.Render);
+    }
+
+    void ConfirmCancelBuild(ProjectTabState tab, int idx)
+    {
+        var slot = tab.Slots[idx];
+        var role = tab.BuildQueue.CurrentBuilder == slot.Name
+            ? "build token" : "queued build request";
+        if (MessageBox.Show($"Cancel {slot.Name.ToUpper()}'s {role}?", "Cancel Build",
+                MessageBoxButton.YesNo, MessageBoxImage.Warning) == MessageBoxResult.Yes)
+            tab.BuildQueue.CancelAgent(slot.Name);
     }
 
     void ConfirmKillAgent(ProjectTabState tab, int idx)

@@ -10,7 +10,7 @@ namespace AgentGrid.Models;
 
 record AgentSlot(string Name, string WorkDir, Color Accent,
     Border Host, Border Frame, System.Diagnostics.Process? Proc, IntPtr Hwnd,
-    Ellipse StatusDot, TextBlock TaskLabel, AgentState State);
+    Ellipse StatusDot, TextBlock TaskLabel, Button CancelBuildBtn, AgentState State);
 
 class ProjectTabState
 {
