@@ -10,8 +10,8 @@ public class AppConfig
     public List<string> TabbedProjectIds { get; set; } = [];
     public string? ActiveTabProjectId { get; set; }
     public List<string> RecentProjectIds { get; set; } = [];
-    public string DefaultBaseDirectory { get; set; } = "";
-    public string ClaudeModel { get; set; } = "claude-sonnet-5";
+    public string DefaultBaseDirectory { get; set; } = @"D:\Projects";
+    public string ClaudeModel { get; set; } = "claude-opus-5[1m]";
 }
 
 public class ProjectConfig
@@ -38,9 +38,19 @@ public class ProjectConfig
     // queue still serializes builds).
     public string P4MainPath { get; set; } = "";
 
+    // Workspace-relative path fragments whose modification can invalidate a
+    // gate run, e.g. ["codex/compiler/", "codex/foreword/", "seed/"]. A build
+    // request whose shelved files touch none of them is refused: it did not
+    // need the token and queueing for it starves the agents that do. Empty
+    // disables the check, so a project that has never said what affects its
+    // seed keeps queueing everything.
+    public List<string> SeedPaths { get; set; } = [];
+
     // Models offered in the model pickers; the field stays free-text editable.
     public static readonly string[] KnownModels =
     [
+        "claude-opus-5[1m]",
+        "claude-opus-5",
         "claude-opus-4-8[1m]",
         "claude-opus-4-8",
         "claude-fable-5",

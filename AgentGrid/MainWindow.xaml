@@ -8,27 +8,8 @@
         <Border DockPanel.Dock="Top" Background="#1E1E1E" BorderBrush="#333"
                 BorderThickness="0,0,0,1" Padding="4,2">
             <DockPanel>
-                <StackPanel Orientation="Horizontal" DockPanel.Dock="Left">
-                    <Button x:Name="BtnLaunchAll" Content="Launch All" Margin="2" Padding="14,3"
-                            Background="#264F78" Foreground="White" BorderBrush="#444"
-                            FontSize="11" FontWeight="Bold"/>
-                    <Button x:Name="BtnResumeAll" Content="Resume All (-r)" Margin="2" Padding="14,3"
-                            Background="#3A5F3A" Foreground="White" BorderBrush="#444" FontSize="11"/>
-                    <Button x:Name="BtnKillAll" Content="Kill All" Margin="2" Padding="14,3"
-                            Background="#8B0000" Foreground="White" BorderBrush="#444" FontSize="11"/>
-
-                    <Border Margin="12,0,0,0" Padding="6,2" Background="#252525"
-                            BorderBrush="#333" BorderThickness="1" CornerRadius="3"
-                            VerticalAlignment="Center">
-                        <StackPanel Orientation="Horizontal">
-                            <TextBlock Text="BUILD:" Foreground="#888" FontSize="10"
-                                       FontWeight="Bold" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                            <TextBlock x:Name="TxtBuildQueue" Text="idle" Foreground="#666"
-                                       FontSize="10" VerticalAlignment="Center"/>
-                        </StackPanel>
-                    </Border>
-                </StackPanel>
-
+                <!-- Right group is docked FIRST so it always keeps its width; a long
+                     left-hand group gets clipped instead of over-painting these. -->
                 <StackPanel Orientation="Horizontal" DockPanel.Dock="Right"
                             HorizontalAlignment="Right">
                     <TextBlock x:Name="TxtProjectName" Foreground="#888" FontSize="11"
@@ -38,12 +19,37 @@
                     <ComboBox x:Name="CmbModel" IsEditable="True" Width="170" Margin="0,2,6,2"
                               FontSize="11" VerticalAlignment="Center"
                               ToolTip="Project model default. Applies to future launches only; running agents keep their model until relaunched."/>
+                    <!-- dev channel only; MainWindow collapses it otherwise -->
+                    <Button x:Name="BtnPromote" Content="Promote to Stable" Margin="2"
+                            Padding="10,3" Background="#7A5A00" Foreground="White"
+                            BorderBrush="#555" FontSize="11" Visibility="Collapsed"
+                            ToolTip="Copy this dev build into the stable channel, then relaunch as stable."/>
                     <Button x:Name="BtnEditProject" Content="Edit Project" Margin="2"
                             Padding="10,3" Background="#3A3A5C" Foreground="White"
                             BorderBrush="#555" FontSize="11"/>
                     <Button x:Name="BtnArchivedProjects" Content="Archived Projects" Margin="2"
                             Padding="10,3" Background="#444" Foreground="White"
                             BorderBrush="#555" FontSize="11"/>
+                </StackPanel>
+
+                <StackPanel Orientation="Horizontal" DockPanel.Dock="Left">
+                    <Button x:Name="BtnLaunchAll" Content="Launch All" Margin="2" Padding="14,3"
+                            Background="#264F78" Foreground="White" BorderBrush="#444"
+                            FontSize="11" FontWeight="Bold"/>
+                    <Button x:Name="BtnResumeAll" Content="Resume All (-r)" Margin="2" Padding="14,3"
+                            Background="#3A5F3A" Foreground="White" BorderBrush="#444" FontSize="11"/>
+                    <Button x:Name="BtnKillAll" Content="Kill All" Margin="2" Padding="14,3"
+                            Background="#8B0000" Foreground="White" BorderBrush="#444" FontSize="11"/>
+                    <Button x:Name="BtnLog" Content="Log" Margin="12,2,2,2" Padding="14,3"
+                            Background="#2A4A5A" Foreground="White" BorderBrush="#444"
+                            FontSize="11"
+                            ToolTip="Timestamped agent state changes, build queue moves, and coordinator messages."/>
+
+                    <!-- Who holds the build token, for how long, and who is waiting. -->
+                    <TextBlock x:Name="TxtQueue" Foreground="#AAA" FontSize="11"
+                               VerticalAlignment="Center" Margin="14,0,0,0"
+                               FontFamily="Cascadia Mono, Consolas, Courier New"
+                               ToolTip="Build token holder, how long they have held it, and the queue behind them."/>
                 </StackPanel>
             </DockPanel>
         </Border>

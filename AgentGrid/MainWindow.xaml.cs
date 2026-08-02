@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -53,8 +54,32 @@ public partial class MainWindow : Window
 
     readonly Dictionary<string, ProjectTabState> _tabs = [];
     string? _activeTabId;
+
+    // One coordination service per Perforce main, NOT per project. Two project
+    // configs that submit to the same main are one critical section: Codex was
+    // split across two tabs and each handed out its own build token, so an agent
+    // in one tab could be cleared to gate and copy up while an agent in the other
+    // held the token for the same //Codex/main. Tabs sharing a domain share the
+    // service, the queue, the token, and the toolbar readout.
+    readonly Dictionary<string, BuildQueueService> _queues = [];
+
+    // Set once the window is closing. Killing an agent normally releases whatever
+    // it held -- but the app EXITING is not the fleet giving up its build queue.
+    // Without this, OnClosed kills every slot, each KillAgent calls RemoveAgent,
+    // and the mailboxes are wiped: the outstanding grant and every queued request
+    // deleted from disk. Restarting AgentGrid would then silently strand every
+    // agent that was in line. Shutdown leaves the mailbox exactly as it is; the
+    // next coordinator adopts the grant and re-admits the requests.
+    bool _shuttingDown;
     readonly HashSet<IntPtr> _preExistingHwnds = [];
     bool _loadingToolbar;
+
+    // Activity log, shown by the Log button. In memory only; capped so a
+    // multi-day session cannot grow it without bound.
+    const int MaxLogEntries = 2000;
+    readonly ObservableCollection<string> _log = [];
+    Window? _logWindow;
+    ListBox? _logList;
 
     readonly AppConfig _appConfig;
     readonly ProjectService _projectService;
@@ -76,6 +101,18 @@ public partial class MainWindow : Window
     static readonly Thickness HighlightThickness = new(3);
     static readonly Thickness NormalThickness = new(2);
 
+    static readonly Brush IdleQueueBrush = MakeFrozenBrush(0x77, 0x77, 0x77);
+    static readonly Brush HeldQueueBrush = MakeFrozenBrush(0x55, 0xAA, 0xFF);
+    static readonly Brush LongHoldBrush = MakeFrozenBrush(0xCC, 0x88, 0x33);
+
+    // A gate run is ~10 minutes. Past this, the holder is likely doing work that
+    // protocol rule 8 says to do WITHOUT the token, and is starving the others.
+    static readonly TimeSpan LongHold = TimeSpan.FromMinutes(30);
+
+    static readonly Brush ContextIdleBrush = MakeFrozenBrush(0x99, 0x99, 0x99);
+    static readonly Brush ContextHalfBrush = MakeFrozenBrush(0xE0, 0xC0, 0x30);
+    static readonly Brush ContextFullBrush = MakeFrozenBrush(0xFF, 0x6A, 0x00);
+
     public MainWindow(AppConfig appConfig, ProjectService projectService)
     {
         _appConfig = appConfig;
@@ -90,6 +127,10 @@ public partial class MainWindow : Window
         BtnKillAll.Click += (_, _) => ConfirmKillAll();
         BtnEditProject.Click += (_, _) => EditProject();
         BtnArchivedProjects.Click += (_, _) => ShowArchivedProjects();
+        BtnLog.Click += (_, _) => ShowLog();
+
+        BtnPromote.Visibility = Promote.CanPromote ? Visibility.Visible : Visibility.Collapsed;
+        BtnPromote.Click += (_, _) => PromoteToStable();
 
         foreach (var m in ProjectConfig.KnownModels)
             CmbModel.Items.Add(m);
@@ -131,10 +172,41 @@ public partial class MainWindow : Window
 
     // --- Tab Management ---
 
+    // "//Codex/main/" and "//Codex/main/..." are the same main and must land in
+    // the same domain. A project with no P4MainPath keeps its own id as the
+    // domain -- there is no shared main to race over, and the id keeps its
+    // existing "<id>.coordinator" lock file.
+    static string DomainKey(ProjectConfig project)
+    {
+        var path = project.P4MainPath.Trim();
+        if (string.IsNullOrEmpty(path)) return project.Id;
+
+        if (path.EndsWith("...")) path = path[..^3];
+        return path.Trim('/').ToLowerInvariant();
+    }
+
+    BuildQueueService QueueForDomain(ProjectConfig project)
+    {
+        var domain = DomainKey(project);
+        if (_queues.TryGetValue(domain, out var existing))
+        {
+            existing.AddProject(project);
+            return existing;
+        }
+
+        var service = new BuildQueueService(domain, project);
+        // Routed across every tab in the domain, not bound to one: the agent a
+        // grant is addressed to may live in a different tab than the request that
+        // freed the token.
+        service.PostToAgent = PostToAgentTerminal;
+        _queues[domain] = service;
+        return service;
+    }
+
     void AddProjectTab(ProjectConfig project)
     {
         var tab = new ProjectTabState(project);
-        tab.BuildQueue.PostToAgent = (agentName, message) => PostToAgentTerminal(tab, agentName, message);
+        tab.BuildQueue = QueueForDomain(project);
         tab.PreExistingHwnds = SnapshotVisibleWindows();
         tab.ContentGrid = new Grid();
         tab.ContentGrid.Visibility = Visibility.Collapsed;
@@ -152,6 +224,14 @@ public partial class MainWindow : Window
 
         for (int i = 0; i < tab.Slots.Count; i++)
             KillAgent(tab, i);
+
+        // Only when the LAST project in the domain closes. Releasing on the first
+        // would drop the token another still-open tab's fleet is queueing on.
+        if (tab.BuildQueue.RemoveProject(projectId) == 0)
+        {
+            tab.BuildQueue.ReleaseLock();
+            _queues.Remove(DomainKey(tab.Project));
+        }
 
         ContentArea.Children.Remove(tab.ContentGrid);
         _tabs.Remove(projectId);
@@ -211,7 +291,8 @@ public partial class MainWindow : Window
     void UpdateToolbar(ProjectTabState? tab)
     {
         TxtProjectName.Text = tab?.Project.Name ?? "";
-        Title = tab != null ? $"AgentGrid -- {tab.Project.Name}" : "AgentGrid";
+        Title = $"AgentGrid [{AppInfo.Channel}] {AppInfo.Version}"
+              + (tab != null ? $" -- {tab.Project.Name}" : "");
 
         _loadingToolbar = true;
         CmbModel.Text = EffectiveProjectModel(tab);
@@ -447,6 +528,64 @@ public partial class MainWindow : Window
         listWin.ShowDialog();
     }
 
+    // Ship the build you just smoke-tested, from the window you smoke-tested it
+    // in. The copy is safe with stable running (files are renamed aside), but a
+    // RELAUNCH is only offered when this is the only instance -- otherwise it
+    // would raise a second stable alongside the live one.
+    void PromoteToStable()
+    {
+        if (MessageBox.Show(
+                $"Promote this build to stable?\n\n{AppInfo.Version}\n\n" +
+                "The current stable is archived first. A running stable keeps its\n" +
+                "build until it is relaunched.",
+                "Promote to Stable", MessageBoxButton.YesNo, MessageBoxImage.Question)
+            != MessageBoxResult.Yes)
+            return;
+
+        string archive;
+        try
+        {
+            archive = Promote.Run();
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"Promote failed:\n{ex.Message}", "Promote to Stable",
+                MessageBoxButton.OK, MessageBoxImage.Error);
+            return;
+        }
+
+        AppendLog("deploy", $"promoted {AppInfo.Version} to stable (previous stable archived to {archive})");
+
+        if (!Promote.IsOnlyInstance)
+        {
+            MessageBox.Show(
+                "Promoted.\n\nAnother AgentGrid is running, so stable was not relaunched.\n" +
+                "Close it and launch from the AgentGrid shortcut to pick this build up.",
+                "Promote to Stable", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        bool agentsRunning = _tabs.Values.Any(t => t.Slots.Any(s => s.Hwnd != IntPtr.Zero));
+        var prompt = agentsRunning
+            ? "Promoted.\n\nRelaunch as stable now? This kills the agents running in this window."
+            : "Promoted.\n\nRelaunch as stable now?";
+
+        if (MessageBox.Show(prompt, "Promote to Stable",
+                MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+            return;
+
+        try
+        {
+            Process.Start(new ProcessStartInfo(Promote.StableExe) { UseShellExecute = true });
+            Close(); // OnClosed kills this window's agents and releases its locks
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"Could not launch stable:\n{ex.Message}", "Promote to Stable",
+                MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
     void EditProject()
     {
         if (_activeTabId == null || !_tabs.TryGetValue(_activeTabId, out var tab)) return;
@@ -457,10 +596,33 @@ public partial class MainWindow : Window
         editor.Owner = this;
         if (editor.ShowDialog() == true && editor.Saved)
         {
+            RehomeQueue(tab);
             RefreshTabPreservingAgents(tab);
             BuildTabStrip();
             UpdateToolbar(tab);
         }
+    }
+
+    // Editing P4MainPath moves a project into (or out of) a shared critical
+    // section, so the tab has to change services. Without this, setting the Codex
+    // main on a second Codex tab would save the field and change nothing: the tab
+    // would keep granting from its own private queue.
+    void RehomeQueue(ProjectTabState tab)
+    {
+        var domain = DomainKey(tab.Project);
+        if (_queues.TryGetValue(domain, out var current) && ReferenceEquals(current, tab.BuildQueue))
+            return;
+
+        var previous = tab.BuildQueue;
+        if (previous.RemoveProject(tab.Project.Id) == 0)
+        {
+            previous.ReleaseLock();
+            var stale = _queues.FirstOrDefault(kv => ReferenceEquals(kv.Value, previous)).Key;
+            if (stale != null) _queues.Remove(stale);
+        }
+
+        tab.BuildQueue = QueueForDomain(tab.Project);
+        AppendLog(tab.Project.Name, $"build coordination domain: {domain}");
     }
 
     // Rebuild a tab's grid to pick up edited names/colors/dirs/plugin buttons
@@ -505,12 +667,21 @@ public partial class MainWindow : Window
 
     // Coordination messages land in the agent's Claude prompt. Dropped if the
     // terminal isn't running -- the grant file in the sidecar dir is the
-    // durable half of the notification.
-    void PostToAgentTerminal(ProjectTabState tab, string agentName, string message)
+    // durable half of the notification, and the log records the drop.
+    void PostToAgentTerminal(string agentName, string message)
     {
-        var idx = tab.Slots.FindIndex(s => s.Name == agentName);
-        if (idx < 0) return;
-        SendTextToAgent(tab, idx, message);
+        foreach (var tab in _tabs.Values)
+        {
+            var idx = tab.Slots.FindIndex(s => s.Name == agentName);
+            if (idx < 0) continue;
+
+            bool delivered = tab.Slots[idx].Hwnd != IntPtr.Zero;
+            AppendLog($"{tab.Project.Name}/{agentName}",
+                delivered ? message : $"(NOT DELIVERED -- terminal not running) {message}");
+
+            SendTextToAgent(tab, idx, message);
+            return;
+        }
     }
 
     // --- Focus Polling ---
@@ -568,10 +739,15 @@ public partial class MainWindow : Window
 
     void PollAgentStates()
     {
+        // Once per SERVICE, not once per tab: two tabs sharing a domain share the
+        // service, and polling it twice a tick would run the admission and grant
+        // paths twice over the same mailboxes.
+        foreach (var queue in _queues.Values)
+            queue.Poll();
+
         foreach (var kvp in _tabs)
         {
             var tab = kvp.Value;
-            tab.BuildQueue.Poll();
 
             for (int i = 0; i < tab.Slots.Count; i++)
             {
@@ -584,8 +760,9 @@ public partial class MainWindow : Window
                 if (slot.CancelBuildBtn.Visibility != cancelVis)
                     slot.CancelBuildBtn.Visibility = cancelVis;
 
+                UpdateContextReadout(tab, i, slot);
+
                 AgentState state;
-                string? task = null;
 
                 if (slot.Hwnd == IntPtr.Zero && slot.Proc == null)
                     state = AgentState.Idle;
@@ -594,49 +771,187 @@ public partial class MainWindow : Window
                 else if (slot.State is AgentState.Launching or AgentState.Initializing)
                     state = slot.State;
                 else if (sidecarStatus != null)
-                {
                     state = sidecarStatus.State;
-                    task = sidecarStatus.Task;
-                }
                 else if (slot.Hwnd != IntPtr.Zero)
                     state = AgentState.Working;
                 else
                     state = slot.State;
 
-                if (state != slot.State || task != slot.TaskLabel.Text)
+                if (state != slot.State)
                 {
+                    // The agent's self-reported task is worth logging, but not worth
+                    // a label in the header: it painted over the buttons, and the
+                    // status dot already carries the state.
+                    var task = sidecarStatus?.Task;
+                    AppendLog($"{tab.Project.Name}/{slot.Name}",
+                        $"{slot.State} -> {state}" + (task != null ? $"  ({task})" : ""));
+
                     tab.Slots[i] = slot with { State = state };
                     slot.StatusDot.Fill = StateBrush(state);
-                    slot.TaskLabel.Text = task ?? "";
                 }
             }
-        }
 
-        // Update build queue display for active tab
-        if (_activeTabId != null && _tabs.TryGetValue(_activeTabId, out var activeTab))
-            UpdateBuildQueueDisplay(activeTab);
+            var summary = QueueSummary(tab);
+            if (summary != tab.LastQueueSummary)
+            {
+                // Skip the startup transition into "idle" -- it is not a queue move.
+                if (tab.LastQueueSummary != "")
+                    AppendLog(tab.Project.Name, $"build queue: {summary}");
+                tab.LastQueueSummary = summary;
+            }
+
+            UpdateCoordinatorState(tab);
+
+            if (tab.Project.Id == _activeTabId)
+                UpdateQueueReadout(tab);
+        }
     }
 
-    void UpdateBuildQueueDisplay(ProjectTabState tab)
+    // How full the agent's context window is, straight out of its transcript, so
+    // it is current every turn -- including the turn right after Init, with
+    // nothing to ask the agent for. Blank when there is no transcript to read
+    // (never launched, or a Claude Code layout we no longer recognize): the
+    // failure mode of an unreadable number must be silence, not a wrong number.
+    void UpdateContextReadout(ProjectTabState tab, int idx, AgentSlot slot)
+    {
+        var pct = ContextService.PercentUsed(slot.WorkDir, ResolveModel(tab, idx));
+        var text = pct is int p ? $"{p}%" : "";
+        if (slot.ContextText.Text == text) return;
+
+        slot.ContextText.Text = text;
+        slot.ContextText.Foreground =
+            pct is int full && full >= 75 ? ContextFullBrush :
+            pct is int half && half >= 50 ? ContextHalfBrush :
+            ContextIdleBrush;
+    }
+
+    // The toolbar answers the only three questions the queue raises: who holds the
+    // build token, how long they have held it, and who is behind them. A hold that
+    // has run long is the signal to go look at that agent -- there is no timeout,
+    // the human is the timeout (Cancel Build revokes it).
+    void UpdateQueueReadout(ProjectTabState tab)
+    {
+        // An observer does not run the queue, so it has no holder to report. Say
+        // that, rather than "free" -- which would read as "the token is available"
+        // when the coordinating instance may well have just granted it.
+        if (!tab.BuildQueue.IsCoordinator)
+        {
+            TxtQueue.Text = $"build token: coordinated by {tab.BuildQueue.CoordinatedBy}";
+            TxtQueue.Foreground = IdleQueueBrush;
+            return;
+        }
+
+        var holder = tab.BuildQueue.CurrentBuilder;
+        if (holder == null)
+        {
+            TxtQueue.Text = "build token: free";
+            TxtQueue.Foreground = IdleQueueBrush;
+            return;
+        }
+
+        var held = tab.BuildQueue.TokenHeldFor ?? TimeSpan.Zero;
+        var clock = held.TotalHours >= 1
+            ? $"{(int)held.TotalHours}:{held.Minutes:00}:{held.Seconds:00}"
+            : $"{held.Minutes:00}:{held.Seconds:00}";
+
+        var waiting = tab.BuildQueue.GetQueueOrder().Where(n => n != holder).ToList();
+        var queued = waiting.Count > 0 ? $"   queued: {string.Join(" > ", waiting)}" : "";
+
+        TxtQueue.Text = $"build token: {holder} {clock}{queued}";
+        TxtQueue.Foreground = held >= LongHold ? LongHoldBrush : HeldQueueBrush;
+    }
+
+    // Whether this instance coordinates a project can change while running: the
+    // instance holding the lock may exit, and this one takes over on the next
+    // tick. Log the transition and keep the toolbar honest about it.
+    void UpdateCoordinatorState(ProjectTabState tab)
+    {
+        var role = tab.BuildQueue.IsCoordinator
+            ? "coordinator"
+            : $"observer -- coordinated by {tab.BuildQueue.CoordinatedBy}";
+
+        if (role != tab.LastCoordinatorRole)
+        {
+            if (tab.LastCoordinatorRole != "")
+                AppendLog(tab.Project.Name, $"role: {role}");
+            tab.LastCoordinatorRole = role;
+        }
+
+        if (tab.Project.Id != _activeTabId) return;
+
+        TxtProjectName.Text = tab.BuildQueue.IsCoordinator
+            ? tab.Project.Name
+            : $"{tab.Project.Name}  (read-only -- coordinated by {tab.BuildQueue.CoordinatedBy})";
+    }
+
+    static string QueueSummary(ProjectTabState tab)
     {
         var queue = tab.BuildQueue.GetQueueOrder();
         var builder = tab.BuildQueue.CurrentBuilder;
-
-        if (builder == null && queue.Count == 0)
-        {
-            TxtBuildQueue.Text = "idle";
-            TxtBuildQueue.Foreground = new SolidColorBrush(Color.FromRgb(0x66, 0x66, 0x66));
-            return;
-        }
+        if (builder == null && queue.Count == 0) return "idle";
 
         var parts = new List<string>();
         if (builder != null)
             parts.Add($"{builder}(building)");
         foreach (var name in queue.Where(n => n != builder))
             parts.Add($"{name}(waiting)");
+        return string.Join(" -> ", parts);
+    }
 
-        TxtBuildQueue.Text = string.Join(" -> ", parts);
-        TxtBuildQueue.Foreground = new SolidColorBrush(Color.FromRgb(0xCC, 0xCC, 0xCC));
+    // --- Activity Log ---
+
+    void AppendLog(string source, string message)
+    {
+        _log.Add($"{DateTime.Now:HH:mm:ss}  {source}  {message}");
+        while (_log.Count > MaxLogEntries) _log.RemoveAt(0);
+        if (_logList != null && _log.Count > 0)
+            _logList.ScrollIntoView(_log[^1]);
+    }
+
+    void ShowLog()
+    {
+        if (_logWindow != null)
+        {
+            _logWindow.Activate();
+            return;
+        }
+
+        var list = new ListBox
+        {
+            ItemsSource = _log,
+            Background = new SolidColorBrush(Color.FromRgb(0x1A, 0x1A, 0x1A)),
+            BorderThickness = new Thickness(0),
+            FontFamily = new FontFamily("Cascadia Mono, Consolas, Courier New"),
+            FontSize = 11,
+        };
+        ScrollViewer.SetHorizontalScrollBarVisibility(list, ScrollBarVisibility.Disabled);
+
+        // Coordinator messages are long -- wrap rather than scroll sideways.
+        var template = new DataTemplate();
+        var text = new FrameworkElementFactory(typeof(TextBlock));
+        text.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding("."));
+        text.SetValue(TextBlock.TextWrappingProperty, TextWrapping.Wrap);
+        text.SetValue(TextBlock.ForegroundProperty,
+            new SolidColorBrush(Color.FromRgb(0xCC, 0xCC, 0xCC)));
+        template.VisualTree = text;
+        list.ItemTemplate = template;
+
+        var win = new Window
+        {
+            Title = "AgentGrid -- Activity Log",
+            Width = 900, Height = 520,
+            Background = new SolidColorBrush(Color.FromRgb(0x1A, 0x1A, 0x1A)),
+            Owner = this,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Content = list,
+        };
+        win.Closed += (_, _) => { _logWindow = null; _logList = null; };
+
+        _logWindow = win;
+        _logList = list;
+        win.Show();
+
+        if (_log.Count > 0) list.ScrollIntoView(_log[^1]);
     }
 
     static Brush StateBrush(AgentState state) => state switch
@@ -935,6 +1250,19 @@ public partial class MainWindow : Window
         DockPanel.SetDock(statusDot, Dock.Left);
         header.Children.Add(statusDot);
 
+        // How full this agent's context window is. Docked Left immediately after
+        // the dot, so it sits in fixed space beside it and the WorkDir label --
+        // which is the element that ellipsizes -- absorbs the slack.
+        var contextText = new TextBlock
+        {
+            Foreground = ContextIdleBrush, FontSize = 11, FontWeight = FontWeights.Bold,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(6, 0, 0, 0),
+            FontFamily = new FontFamily("Cascadia Mono, Consolas, Courier New"),
+        };
+        DockPanel.SetDock(contextText, Dock.Left);
+        header.Children.Add(contextText);
+
         var label = new TextBlock
         {
             Text = $"  {name.ToUpper()}  --  {dir}",
@@ -944,19 +1272,11 @@ public partial class MainWindow : Window
             TextTrimming = TextTrimming.CharacterEllipsis,
         };
         DockPanel.SetDock(label, Dock.Left);
-        header.Children.Add(label);
-
-        var taskLabel = new TextBlock
-        {
-            Text = "",
-            Foreground = new SolidColorBrush(Color.FromRgb(0xAA, 0xAA, 0xAA)),
-            FontSize = 11, FontStyle = FontStyles.Italic,
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(8, 0, 0, 0),
-            TextTrimming = TextTrimming.CharacterEllipsis,
-        };
-        DockPanel.SetDock(taskLabel, Dock.Left);
-        header.Children.Add(taskLabel);
+        // NOTE: added to the header AFTER btnPanel. A DockPanel gives space to
+        // whatever docks first, so a long WorkDir would otherwise starve the
+        // buttons to zero width. The buttons dock first and keep their size; the
+        // label takes what is left and ellipsizes. Same reason the top toolbar
+        // docks its right-hand group first.
 
         var btnPanel = new StackPanel
         {
@@ -1000,6 +1320,7 @@ public partial class MainWindow : Window
         btnPanel.Children.Add(btnKill);
         DockPanel.SetDock(btnPanel, Dock.Right);
         header.Children.Add(btnPanel);
+        header.Children.Add(label);
 
         var hostBorder = new Border
         {
@@ -1027,7 +1348,7 @@ public partial class MainWindow : Window
         };
 
         var slot = new AgentSlot(name, dir, color, hostBorder, frame, null, IntPtr.Zero,
-            statusDot, taskLabel, btnCancelBuild, AgentState.Idle);
+            statusDot, contextText, btnCancelBuild, AgentState.Idle);
         tab.Slots.Add(slot);
 
         btnLaunch.Click += (_, _) => LaunchAgent(capturedTab, capturedIdx, resume: false);
@@ -1083,7 +1404,13 @@ public partial class MainWindow : Window
 
     void LaunchAgent(ProjectTabState tab, int idx, bool resume)
     {
-        KillAgent(tab, idx);
+        // Recycle the slot WITHOUT touching the mailbox. Relaunching a terminal is
+        // not the agent withdrawing from the build queue: the request file is the
+        // agent's statement of intent, and it outlives its terminal. Resume All
+        // after a restart used to delete every queued request and the outstanding
+        // grant, one KillAgent at a time, silently emptying a queue four agents
+        // were waiting in.
+        KillAgent(tab, idx, releaseToken: false);
         var slot = tab.Slots[idx];
         var model = ResolveModel(tab, idx);
         var args = resume
@@ -1202,7 +1529,9 @@ public partial class MainWindow : Window
             KillAgent(tab, idx);
     }
 
-    void KillAgent(ProjectTabState tab, int idx)
+    // releaseToken: true for a human pressing Kill (killing a wedged agent is how
+    // you free its token). false when we are only recycling the terminal.
+    void KillAgent(ProjectTabState tab, int idx, bool releaseToken = true)
     {
         var slot = tab.Slots[idx];
 
@@ -1222,20 +1551,26 @@ public partial class MainWindow : Window
             try { if (!slot.Proc.HasExited) slot.Proc.Kill(true); } catch { }
         }
 
-        tab.BuildQueue.RemoveAgent(slot.Name);
+        if (releaseToken && !_shuttingDown)
+            tab.BuildQueue.RemoveAgent(slot.Name);
+
         tab.Slots[idx] = slot with { Proc = null, Hwnd = IntPtr.Zero, State = AgentState.Idle };
         slot.StatusDot.Fill = StateBrush(AgentState.Idle);
-        slot.TaskLabel.Text = "";
     }
 
     protected override void OnClosed(EventArgs e)
     {
+        _shuttingDown = true;
         _dropTimer?.Stop();
         _stateTimer?.Stop();
         _focusTimer?.Stop();
         foreach (var kvp in _tabs)
             for (int i = 0; i < kvp.Value.Slots.Count; i++)
                 KillAgent(kvp.Value, i);
+
+        foreach (var queue in _queues.Values)
+            queue.ReleaseLock();
+
         base.OnClosed(e);
     }
 

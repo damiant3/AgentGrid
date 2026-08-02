@@ -13,6 +13,10 @@ public class ProjectService
     static readonly string AppDataRoot = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "AgentGrid");
 
+    // Every instance shares one config. Concurrent instances therefore race on
+    // these files -- last writer wins for tab state, which is harmless. What is
+    // NOT harmless is two instances granting build tokens; that is excluded by
+    // the coordinator lock in BuildQueueService, not by splitting the config.
     static readonly string ProjectsDir = Path.Combine(AppDataRoot, "projects");
     static readonly string AppConfigPath = Path.Combine(AppDataRoot, "app-config.json");
 
@@ -41,7 +45,7 @@ public class ProjectService
 
     public void SaveAppConfig(AppConfig config)
     {
-        File.WriteAllText(AppConfigPath, JsonSerializer.Serialize(config, JsonOpts));
+        WriteAtomic(AppConfigPath, JsonSerializer.Serialize(config, JsonOpts));
     }
 
     public ProjectConfig? LoadProject(string id)
@@ -59,7 +63,17 @@ public class ProjectService
     public void SaveProject(ProjectConfig config)
     {
         var path = Path.Combine(ProjectsDir, $"{config.Id}.json");
-        File.WriteAllText(path, JsonSerializer.Serialize(config, JsonOpts));
+        WriteAtomic(path, JsonSerializer.Serialize(config, JsonOpts));
+    }
+
+    // Two instances share these files and every tab switch rewrites the app
+    // config. A torn write would leave the other instance loading a truncated file
+    // and silently falling back to a blank config, so replace, never overwrite.
+    static void WriteAtomic(string path, string contents)
+    {
+        var temp = path + ".tmp";
+        File.WriteAllText(temp, contents);
+        File.Move(temp, path, overwrite: true);
     }
 
     public List<ProjectConfig> ListProjects()

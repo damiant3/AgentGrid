@@ -30,33 +30,41 @@ static class InputService
     const uint WM_KEYUP = 0x0101;
     const int VK_RETURN = 0x0D;
 
+    // Thread.Sleep(1) does not sleep a millisecond: it returns on the next
+    // scheduler tick, 15.6 ms by default and 1 ms only while some other process
+    // happens to have raised the global timer resolution. One sleep per
+    // character therefore cost a 400-character coordinator message about six
+    // seconds, and made it intermittently fast for no visible reason.
+    const int ChunkChars = 128;
+
     public static async Task SendText(IntPtr terminalHwnd, IntPtr parentHwnd, string text)
     {
         await Task.Run(() =>
         {
-            // Find the deepest child window — WT's actual input surface
             var target = FindInputTarget(terminalHwnd);
 
-            foreach (char c in text)
+            for (int i = 0; i < text.Length; i++)
             {
-                PostMessage(target, WM_CHAR, (IntPtr)c, IntPtr.Zero);
-                Thread.Sleep(1);
+                PostMessage(target, WM_CHAR, (IntPtr)text[i], IntPtr.Zero);
+                if ((i + 1) % ChunkChars == 0)
+                    Thread.Sleep(1);
             }
 
             Thread.Sleep(10);
 
-            // Enter key
-            PostMessage(target, WM_KEYDOWN, (IntPtr)VK_RETURN, IntPtr.Zero);
+            // Exactly one Enter. WT's XAML input site treats WM_KEYDOWN, WM_CHAR,
+            // and WM_KEYUP each as a separate Enter, so sending all three submits
+            // the line three times -- invisible for prose (the extra Enters hit an
+            // empty prompt) but it fires a slash command like /init three times.
             PostMessage(target, WM_CHAR, (IntPtr)'\r', IntPtr.Zero);
-            PostMessage(target, WM_KEYUP, (IntPtr)VK_RETURN, IntPtr.Zero);
         });
     }
 
+    // Windows Terminal nests its input surface several windows deep; the
+    // XAML island's class name is the only reliable tell, and the deepest
+    // child is the fallback when it is absent.
     static IntPtr FindInputTarget(IntPtr parent)
     {
-        // Walk the child window tree to find the deepest child.
-        // WT has nested child windows; the input target is usually
-        // the innermost one. Try all children and pick the best match.
         var children = new List<IntPtr>();
         EnumChildWindows(parent, (hwnd, _) =>
         {
@@ -67,7 +75,6 @@ static class InputService
         if (children.Count == 0)
             return parent;
 
-        // Prefer the last (deepest) child, or one with a known WT class name
         foreach (var child in children)
         {
             var cls = GetWindowClass(child);
@@ -76,7 +83,6 @@ static class InputService
                 return child;
         }
 
-        // Otherwise try the last child (usually deepest in z-order)
         return children[^1];
     }
 

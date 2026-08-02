@@ -44,6 +44,11 @@
                        Foreground="#888" FontSize="11" Margin="0,0,0,4" TextWrapping="Wrap"/>
             <TextBox x:Name="TxtP4MainPath" Margin="0,0,0,12"/>
 
+            <TextBlock Text="Seed Paths (which changes need the build token)" FontWeight="Bold" Margin="0,0,0,4"/>
+            <TextBlock Text="Comma separated, workspace relative, e.g. codex/compiler/, codex/foreword/, seed/ . A build request whose shelved files touch none of these is refused as NO TOKEN NEEDED. Blank means every request queues."
+                       Foreground="#888" FontSize="11" Margin="0,0,0,4" TextWrapping="Wrap"/>
+            <TextBox x:Name="TxtSeedPaths" Margin="0,0,0,12"/>
+
             <TextBlock Text="Project Model (default for all agents)" FontWeight="Bold" Margin="0,0,0,4"/>
             <ComboBox x:Name="CmbModel" IsEditable="True" Margin="0,0,0,12"/>
 

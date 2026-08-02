@@ -5,5 +5,19 @@
     <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
     <ApplicationIcon>claude.ico</ApplicationIcon>
+    <Version>1.1.0</Version>
+    <!-- The SDK would otherwise append the git commit hash. Git here is only the
+         publication mirror, so that hash names a GitHub commit rather than the
+         Perforce state the build actually came from. Worse than useless. -->
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
   </PropertyGroup>
+
+  <!-- Every build carries the minute it was produced. AppInfo surfaces it in the
+       title bar: two builds of AgentGrid must never again be indistinguishable
+       without hex-diving the assembly. -->
+  <Target Name="StampBuildTime" BeforeTargets="GetAssemblyAttributes">
+    <PropertyGroup>
+      <InformationalVersion>$(Version)+$([System.DateTime]::Now.ToString(yyyyMMdd-HHmm))</InformationalVersion>
+    </PropertyGroup>
+  </Target>
 </Project>

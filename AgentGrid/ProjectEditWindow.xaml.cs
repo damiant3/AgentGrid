@@ -48,6 +48,7 @@ public partial class ProjectEditWindow : Window
         TxtBaseDir.Text = project.BaseDirectory;
         TxtSourceUrl.Text = string.IsNullOrEmpty(project.SourceUrl) ? "(manual setup)" : project.SourceUrl;
         TxtP4MainPath.Text = project.P4MainPath;
+        TxtSeedPaths.Text = string.Join(", ", project.SeedPaths);
 
         foreach (var m in ProjectConfig.KnownModels)
             CmbModel.Items.Add(m);
@@ -303,6 +304,9 @@ public partial class ProjectEditWindow : Window
         _project.Name = TxtName.Text.Trim();
         _project.InitPromptTemplate = TxtInitPrompt.Text;
         _project.P4MainPath = TxtP4MainPath.Text.Trim();
+        _project.SeedPaths = TxtSeedPaths.Text
+            .Split([',', '\n', '\r'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .ToList();
 
         var projectModel = CmbModel.Text.Trim();
         // Store blank if it just matches the app default, so the project keeps

@@ -21,5 +21,8 @@ Desktop.ini
 # AgentGrid shelf (local backup)
 .shelf/
 
+# Mailbox pointer written into the workspace root at runtime (machine-local paths)
+.agentgrid
+
 # PDFs and other non-source files in root
 *.pdf

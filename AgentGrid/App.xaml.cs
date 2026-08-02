@@ -11,6 +11,8 @@ public partial class App : Application
     {
         base.OnStartup(e);
 
+        AppInfo.Init(e.Args);
+
         var projectService = new ProjectService();
         var appConfig = projectService.LoadAppConfig();
 
