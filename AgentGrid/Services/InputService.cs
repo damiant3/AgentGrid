@@ -37,6 +37,14 @@ static class InputService
     // seconds, and made it intermittently fast for no visible reason.
     const int ChunkChars = 128;
 
+    // The Enter must fall OUTSIDE the receiver's paste window. Claude Code's
+    // input treats characters arriving in one burst as a paste, and a newline
+    // inside a paste is inserted into the buffer instead of submitting the
+    // line -- the message renders in full and just sits there. Per-character
+    // sleeps used to hide this by making a burst impossible; chunking made it
+    // reachable. Longer than any coalescing window, short enough to be unseen.
+    const int SettleBeforeEnterMs = 150;
+
     public static async Task SendText(IntPtr terminalHwnd, IntPtr parentHwnd, string text)
     {
         await Task.Run(() =>
@@ -50,7 +58,7 @@ static class InputService
                     Thread.Sleep(1);
             }
 
-            Thread.Sleep(10);
+            Thread.Sleep(SettleBeforeEnterMs);
 
             // Exactly one Enter. WT's XAML input site treats WM_KEYDOWN, WM_CHAR,
             // and WM_KEYUP each as a separate Enter, so sending all three submits
