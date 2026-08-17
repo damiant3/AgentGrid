@@ -35,6 +35,15 @@ public partial class ProjectEditWindow : Window
 
     public bool Saved { get; private set; }
 
+    // The grid renders 1, 2, or 2x2. Anything else has no layout.
+    static readonly int[] AgentCounts = [1, 2, 4];
+
+    // The rows are rendered from this, not from _project.Agents, so changing the
+    // count can re-render without losing what is typed into the boxes. Written
+    // back to the project only on Save.
+    readonly List<AgentConfig> _agents = [];
+    int _agentCount;
+
     public ProjectEditWindow(ProjectConfig project, AppConfig appConfig, ProjectService projectService)
     {
         _project = project;
@@ -58,6 +67,16 @@ public partial class ProjectEditWindow : Window
 
         TxtInitPrompt.Text = project.InitPromptTemplate;
 
+        _agentCount = Math.Max(1, project.AgentCount);
+        foreach (var a in project.Agents)
+            _agents.Add(new AgentConfig
+            {
+                Name = a.Name, WorkDir = a.WorkDir, AccentColor = a.AccentColor,
+                StrategyOverride = a.StrategyOverride, InitPromptOverride = a.InitPromptOverride,
+                Model = a.Model,
+            });
+
+        BuildCountPicker();
         BuildAgentRows();
         BuildPluginButtonRows();
         BuildAgentPromptEditors();
@@ -67,9 +86,76 @@ public partial class ProjectEditWindow : Window
         BtnCancel.Click += (_, _) => { DialogResult = false; Close(); };
     }
 
+    // Add only. Dropping an agent would leave its embedded terminal parented to
+    // the main window with no slot to draw it in, and the honest way to remove
+    // one is to Kill it first -- which is a decision, not a side effect of
+    // editing a project.
+    void BuildCountPicker()
+    {
+        foreach (var n in AgentCounts)
+            if (n >= _agentCount) CmbAgentCount.Items.Add(n);
+        if (!AgentCounts.Contains(_agentCount)) CmbAgentCount.Items.Insert(0, _agentCount);
+
+        CmbAgentCount.SelectedItem = _agentCount;
+        TxtCountNote.Text = "add only; Kill an agent to remove it";
+
+        CmbAgentCount.SelectionChanged += (_, _) =>
+        {
+            if (CmbAgentCount.SelectedItem is not int chosen || chosen == _agentCount) return;
+            HarvestAgents();
+            _agentCount = chosen;
+            BuildAgentRows();
+            BuildAgentPromptEditors();
+        };
+    }
+
+    // Read the boxes back into _agents so a re-render keeps unsaved edits.
+    void HarvestAgents()
+    {
+        for (int i = 0; i < _agents.Count; i++)
+        {
+            if (i < _agentNames.Count) _agents[i].Name = _agentNames[i].Text.Trim();
+            if (i < _agentDirs.Count) _agents[i].WorkDir = _agentDirs[i].Text.Trim();
+            if (i < _agentModels.Count)
+            {
+                var m = _agentModels[i].Text.Trim();
+                _agents[i].Model = string.IsNullOrEmpty(m) ? null : m;
+            }
+            if (i < _agentColors.Count && _agentColors[i].SelectedItem is ComboBoxItem ci && ci.Tag is string tag)
+                _agents[i].AccentColor = tag;
+            if (i < _agentPrompts.Count)
+            {
+                var p = _agentPrompts[i].Text.Trim();
+                _agents[i].InitPromptOverride = string.IsNullOrEmpty(p) ? null : p;
+            }
+        }
+    }
+
+    // Grow _agents to the chosen count. A new agent gets a placeholder name and
+    // an empty WorkDir on purpose: the workspace it belongs to already exists
+    // (it is a Perforce client root), so guessing a path would either be wrong
+    // or create an empty directory nobody asked for. Save makes the user fill
+    // both in.
+    void EnsureAgentSlots()
+    {
+        while (_agents.Count < _agentCount)
+            _agents.Add(new AgentConfig
+            {
+                Name = $"agent{_agents.Count + 1}",
+                AccentColor = PresetColors[_agents.Count % PresetColors.Length],
+            });
+    }
+
     void BuildAgentRows()
     {
-        int count = _project.AgentCount;
+        EnsureAgentSlots();
+        int count = _agentCount;
+
+        AgentEditGrid.Children.Clear();
+        _agentNames.Clear();
+        _agentDirs.Clear();
+        _agentColors.Clear();
+        _agentModels.Clear();
 
         // Build header row
         AgentEditGrid.RowDefinitions.Clear();
@@ -95,9 +181,9 @@ public partial class ProjectEditWindow : Window
         Grid.SetRow(hdrColor, 0); Grid.SetColumn(hdrColor, 4);
         AgentEditGrid.Children.Add(hdrColor);
 
-        for (int i = 0; i < count && i < _project.Agents.Count; i++)
+        for (int i = 0; i < count && i < _agents.Count; i++)
         {
-            var agent = _project.Agents[i];
+            var agent = _agents[i];
             int row = i + 1;
             AgentEditGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
@@ -172,10 +258,7 @@ public partial class ProjectEditWindow : Window
 
     void BuildPluginButtonRows()
     {
-        var buttons = _project.PluginButtons.Count > 0
-            ? _project.PluginButtons
-            : ProjectConfig.DefaultPluginButtons;
-        foreach (var pb in buttons)
+        foreach (var pb in _project.PluginButtons)
             AddPluginRow(pb);
     }
 
@@ -236,10 +319,12 @@ public partial class ProjectEditWindow : Window
 
     void BuildAgentPromptEditors()
     {
-        int count = _project.AgentCount;
-        for (int i = 0; i < count && i < _project.Agents.Count; i++)
+        PnlAgentPrompts.Children.Clear();
+        _agentPrompts.Clear();
+
+        for (int i = 0; i < _agentCount && i < _agents.Count; i++)
         {
-            var agent = _project.Agents[i];
+            var agent = _agents[i];
 
             var label = new TextBlock
             {
@@ -301,6 +386,53 @@ public partial class ProjectEditWindow : Window
 
     void Save()
     {
+        HarvestAgents();
+
+        var live = _agents.Take(_agentCount).ToList();
+
+        for (int i = 0; i < live.Count; i++)
+        {
+            if (string.IsNullOrWhiteSpace(live[i].Name))
+            {
+                Warn($"Agent {i + 1} needs a name.");
+                return;
+            }
+            if (string.IsNullOrWhiteSpace(live[i].WorkDir))
+            {
+                Warn($"Agent {i + 1} ({live[i].Name}) needs a working directory.");
+                return;
+            }
+        }
+
+        // Mailboxes, terminal routing and the fleet rollup are all keyed by agent
+        // NAME. Two agents sharing one would share a build-request file and a
+        // grant, which is the double-grant the token exists to prevent arriving
+        // through the config.
+        var duplicate = live.GroupBy(a => a.Name, StringComparer.OrdinalIgnoreCase)
+            .FirstOrDefault(g => g.Count() > 1);
+        if (duplicate != null)
+        {
+            Warn($"Two agents are both named '{duplicate.Key}'. Names must be unique: " +
+                 "the coordination mailboxes are keyed by name.");
+            return;
+        }
+
+        // Only for agents being ADDED, and only when the directory is missing.
+        // An existing agent's WorkDir is a Perforce client root that is already
+        // there; creating one from a typo would be a silent new empty workspace.
+        for (int i = _project.Agents.Count; i < live.Count; i++)
+        {
+            try { System.IO.Directory.CreateDirectory(live[i].WorkDir); }
+            catch (Exception ex)
+            {
+                Warn($"Could not create {live[i].WorkDir}:\n{ex.Message}");
+                return;
+            }
+        }
+
+        _project.AgentCount = _agentCount;
+        _project.Agents = live;
+
         _project.Name = TxtName.Text.Trim();
         _project.InitPromptTemplate = TxtInitPrompt.Text;
         _project.P4MainPath = TxtP4MainPath.Text.Trim();
@@ -313,28 +445,6 @@ public partial class ProjectEditWindow : Window
         // inheriting future app-default changes.
         _project.ClaudeModel =
             projectModel == _appConfig.ClaudeModel ? "" : projectModel;
-
-        int count = _project.AgentCount;
-        for (int i = 0; i < count && i < _agentNames.Count; i++)
-        {
-            _project.Agents[i].Name = _agentNames[i].Text.Trim();
-            _project.Agents[i].WorkDir = _agentDirs[i].Text.Trim();
-
-            if (_agentColors[i].SelectedItem is ComboBoxItem ci && ci.Tag is string tag)
-                _project.Agents[i].AccentColor = tag;
-
-            if (i < _agentModels.Count)
-            {
-                var agentModel = _agentModels[i].Text.Trim();
-                _project.Agents[i].Model = string.IsNullOrEmpty(agentModel) ? null : agentModel;
-            }
-
-            if (i < _agentPrompts.Count)
-            {
-                var promptOverride = _agentPrompts[i].Text.Trim();
-                _project.Agents[i].InitPromptOverride = string.IsNullOrEmpty(promptOverride) ? null : promptOverride;
-            }
-        }
 
         _project.PluginButtons = [];
         foreach (var pr in _pluginRows)
@@ -353,4 +463,7 @@ public partial class ProjectEditWindow : Window
         DialogResult = true;
         Close();
     }
+
+    static void Warn(string message) =>
+        MessageBox.Show(message, "Edit Project", MessageBoxButton.OK, MessageBoxImage.Warning);
 }
