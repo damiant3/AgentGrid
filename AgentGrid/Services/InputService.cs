@@ -44,28 +44,50 @@ static class InputService
     // sleeps used to hide this by making a burst impossible; chunking made it
     // reachable. Longer than any coalescing window, short enough to be unseen.
     const int SettleBeforeEnterMs = 150;
+    const int SettleAfterEnterMs = 250;
+
+    // Callers are fire-and-forget (`_ = SendText(...)`) and the coordinator
+    // routes every message it finds in one poll tick, so two sends were
+    // regularly in flight at once. Concurrent WM_CHAR posts interleave
+    // character by character in the receiving terminal, and the settle before
+    // Enter widens the window rather than closing it. One send at a time,
+    // globally: a send costs a few hundred ms and nothing needs two.
+    static readonly SemaphoreSlim SendGate = new(1, 1);
 
     public static async Task SendText(IntPtr terminalHwnd, IntPtr parentHwnd, string text)
     {
-        await Task.Run(() =>
+        await SendGate.WaitAsync();
+        try
         {
-            var target = FindInputTarget(terminalHwnd);
-
-            for (int i = 0; i < text.Length; i++)
+            await Task.Run(() =>
             {
-                PostMessage(target, WM_CHAR, (IntPtr)text[i], IntPtr.Zero);
-                if ((i + 1) % ChunkChars == 0)
-                    Thread.Sleep(1);
-            }
+                var target = FindInputTarget(terminalHwnd);
 
-            Thread.Sleep(SettleBeforeEnterMs);
+                for (int i = 0; i < text.Length; i++)
+                {
+                    PostMessage(target, WM_CHAR, (IntPtr)text[i], IntPtr.Zero);
+                    if ((i + 1) % ChunkChars == 0)
+                        Thread.Sleep(1);
+                }
 
-            // Exactly one Enter. WT's XAML input site treats WM_KEYDOWN, WM_CHAR,
-            // and WM_KEYUP each as a separate Enter, so sending all three submits
-            // the line three times -- invisible for prose (the extra Enters hit an
-            // empty prompt) but it fires a slash command like /init three times.
-            PostMessage(target, WM_CHAR, (IntPtr)'\r', IntPtr.Zero);
-        });
+                Thread.Sleep(SettleBeforeEnterMs);
+
+                // Exactly one Enter. WT's XAML input site treats WM_KEYDOWN, WM_CHAR,
+                // and WM_KEYUP each as a separate Enter, so sending all three submits
+                // the line three times -- invisible for prose (the extra Enters hit an
+                // empty prompt) but it fires a slash command like /init three times.
+                PostMessage(target, WM_CHAR, (IntPtr)'\r', IntPtr.Zero);
+
+                // Held before the next send starts, for the same reason the
+                // Enter waits: a burst arriving while the receiver is still
+                // submitting the previous line is read as part of it.
+                Thread.Sleep(SettleAfterEnterMs);
+            });
+        }
+        finally
+        {
+            SendGate.Release();
+        }
     }
 
     // Windows Terminal nests its input surface several windows deep; the
