@@ -62,12 +62,6 @@ public class ProjectConfig
     public const string DefaultInitPrompt =
         "Hello! Please read CLAUDE.md, check your memory for handoff instructions, " +
         "review any stale handoffs, and report ready status.";
-
-    public static List<PluginButton> DefaultPluginButtons =>
-    [
-        new() { Label = "Merge Down", Command = "please run a merge-down from main into my stream, resolve, and submit", Color = "#2A5A2A" },
-        new() { Label = "Copy Up", Command = "please copy-up my stream to main, resolve, and submit", Color = "#2A4A6A" },
-    ];
 }
 
 public class PluginButton
@@ -100,6 +94,12 @@ public class AgentStatus
     public AgentState State { get; set; } = AgentState.Idle;
     public string? Task { get; set; }
     public DateTime? Timestamp { get; set; }
+
+    // Where this agent is working: path fragments, subsystems, whatever names the
+    // ground it is standing on. Two agents whose claims overlap are about to
+    // collide, which is the thing a manager agent needs to see and cannot infer
+    // from Task prose.
+    public List<string> Claim { get; set; } = [];
 }
 
 // Body of a sidecar build-request file. An empty file is the legacy form

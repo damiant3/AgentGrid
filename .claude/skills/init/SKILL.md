@@ -22,6 +22,9 @@ the entire Codex workflow.
 Read ALL of the following with the Read tool. Do them in parallel:
 
 - `CLAUDE.md` -- project rules (if not already in context)
+- `agentgrid-backlog.md` -- this repo's register of open capabilities. A
+  green build is not the absence of work; the register is where the work
+  is. Report its open entries in Step 7.
 - `docs/Agents/CoordinationProtocol.md` -- the sidecar protocol agents use
 - All source files in `AgentGrid/` (skip `bin/` and `obj/`):
   - `AgentGrid/App.xaml.cs`
@@ -83,6 +86,7 @@ trust the code but flag the discrepancy.
 After ALL steps complete, report to the user:
 
 - **Working directory** and build status expectation
+- **Backlog:** the open entries in `agentgrid-backlog.md`, one line each
 - **Perforce state:** pending CLs, shelved CLs, opened files (one line each)
 - **Handoff notes:** anything relevant from memory, especially unverified
   work the previous session left behind

@@ -128,6 +128,7 @@ public partial class MainWindow : Window
         BtnEditProject.Click += (_, _) => EditProject();
         BtnArchivedProjects.Click += (_, _) => ShowArchivedProjects();
         BtnLog.Click += (_, _) => ShowLog();
+        BtnDashboard.Click += (_, _) => ShowDashboard();
 
         BtnPromote.Visibility = Promote.CanPromote ? Visibility.Visible : Visibility.Collapsed;
         BtnPromote.Click += (_, _) => PromoteToStable();
@@ -199,6 +200,7 @@ public partial class MainWindow : Window
         // grant is addressed to may live in a different tab than the request that
         // freed the token.
         service.PostToAgent = PostToAgentTerminal;
+        service.ObserveAgent = ObserveAgent;
         _queues[domain] = service;
         return service;
     }
@@ -739,6 +741,11 @@ public partial class MainWindow : Window
 
     void PollAgentStates()
     {
+        // BEFORE the queues poll: their rollup reads this tick's observations
+        // through ObserveAgent, and a stale one would publish a terminal that has
+        // since died as running.
+        RefreshObservations();
+
         // Once per SERVICE, not once per tab: two tabs sharing a domain share the
         // service, and polling it twice a tick would run the admission and grant
         // paths twice over the same mailboxes.
@@ -805,7 +812,30 @@ public partial class MainWindow : Window
             if (tab.Project.Id == _activeTabId)
                 UpdateQueueReadout(tab);
         }
+
+        if (_dashWindow != null)
+            UpdateDashboard();
     }
+
+    // Everything we can see about each agent without asking it, taken once a tick
+    // and shared by the slot headers and the fleet rollup. Keyed by agent name,
+    // which is already required to be unique across a domain's tabs (the mailbox
+    // lookup in BuildQueueService assumes it).
+    readonly Dictionary<string, AgentObservation> _observations = [];
+
+    void RefreshObservations()
+    {
+        _observations.Clear();
+        foreach (var tab in _tabs.Values)
+            for (int i = 0; i < tab.Slots.Count; i++)
+            {
+                var slot = tab.Slots[i];
+                var (pct, last) = ContextService.Observe(slot.WorkDir, ResolveModel(tab, i));
+                _observations[slot.Name] = new AgentObservation(slot.Hwnd != IntPtr.Zero, pct, last);
+            }
+    }
+
+    AgentObservation? ObserveAgent(string agentName) => _observations.GetValueOrDefault(agentName);
 
     // How full the agent's context window is, straight out of its transcript, so
     // it is current every turn -- including the turn right after Init, with
@@ -814,7 +844,7 @@ public partial class MainWindow : Window
     // failure mode of an unreadable number must be silence, not a wrong number.
     void UpdateContextReadout(ProjectTabState tab, int idx, AgentSlot slot)
     {
-        var pct = ContextService.PercentUsed(slot.WorkDir, ResolveModel(tab, idx));
+        var pct = _observations.GetValueOrDefault(slot.Name)?.ContextPercent;
         var text = pct is int p ? $"{p}%" : "";
         if (slot.ContextText.Text == text) return;
 
@@ -953,6 +983,122 @@ public partial class MainWindow : Window
 
         if (_log.Count > 0) list.ScrollIntoView(_log[^1]);
     }
+
+    // --- Fleet Dashboard ---
+    //
+    // One section per DOMAIN, not per tab. A fleet bigger than one grid is split
+    // across several project configs that all submit to the same Perforce main,
+    // and showing it per tab would put half the fleet behind a tab switch --
+    // which is exactly the view a manager agent must not be given.
+
+    Window? _dashWindow;
+    TextBlock? _dashText;
+
+    void ShowDashboard()
+    {
+        if (_dashWindow != null)
+        {
+            _dashWindow.Activate();
+            return;
+        }
+
+        var text = new TextBlock
+        {
+            FontFamily = new FontFamily("Cascadia Mono, Consolas, Courier New"),
+            FontSize = 12,
+            Foreground = new SolidColorBrush(Color.FromRgb(0xDD, 0xDD, 0xDD)),
+            Margin = new Thickness(12),
+        };
+
+        var win = new Window
+        {
+            Title = "AgentGrid -- Fleet Dashboard",
+            Width = 1100, Height = 520,
+            Background = new SolidColorBrush(Color.FromRgb(0x1A, 0x1A, 0x1A)),
+            Owner = this,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Content = new ScrollViewer
+            {
+                Content = text,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            },
+        };
+        win.Closed += (_, _) => { _dashWindow = null; _dashText = null; };
+
+        _dashWindow = win;
+        _dashText = text;
+        win.Show();
+
+        UpdateDashboard();
+    }
+
+    void UpdateDashboard()
+    {
+        if (_dashText == null) return;
+
+        var sb = new System.Text.StringBuilder();
+        foreach (var queue in _queues.Values)
+        {
+            if (queue.Fleet is not FleetStatus fleet) continue;
+            if (sb.Length > 0) sb.Append('\n');
+
+            var role = queue.IsCoordinator ? "coordinator" : $"observer -- coordinated by {queue.CoordinatedBy}";
+            // A project with no P4MainPath has its own id for a domain, which
+            // names nothing a human recognizes. Head it with the projects instead.
+            var heading = fleet.Domain.Contains('/')
+                ? fleet.Domain
+                : string.Join(" + ", fleet.Agents.Select(a => a.Project).Distinct());
+            sb.Append($"{heading}    ({role})\n");
+
+            var holder = fleet.TokenHolder;
+            var waiting = fleet.Queue.Where(n => n != holder).ToList();
+            sb.Append(holder == null
+                ? "build token: free\n\n"
+                : $"build token: {holder} {fleet.TokenHeldMinutes ?? 0:0.0}m" +
+                  (waiting.Count > 0 ? $"   queued: {string.Join(" > ", waiting)}" : "") + "\n\n");
+
+            sb.Append(Row("AGENT", "PROJECT", "SAYS", "TASK", "CLAIM", "CTX", "QUIET", "TERM"));
+            foreach (var a in fleet.Agents)
+                sb.Append(Row(
+                    a.Agent,
+                    a.Project,
+                    a.BuildState is AgentState.Building or AgentState.WaitingForBuild
+                        ? a.BuildState.ToString() : a.State.ToString(),
+                    a.Task ?? "--",
+                    a.Claim.Count > 0 ? string.Join(" ", a.Claim) : "--",
+                    a.ContextPercent is int p ? $"{p}%" : "--",
+                    Quiet(a.LastActivityUtc),
+                    a.TerminalRunning ? "up" : "down"));
+
+            foreach (var a in fleet.Agents)
+                foreach (var other in a.ConflictsWith)
+                    if (string.CompareOrdinal(a.Agent, other) < 0)
+                        sb.Append($"\n!  claim overlap: {a.Agent} <-> {other}   ({string.Join(" ", a.Claim)})");
+        }
+
+        _dashText.Text = sb.Length == 0 ? "No fleet yet." : sb.ToString();
+    }
+
+    // Time since Claude Code last wrote the agent's transcript. This is the half
+    // of "idle" the agent cannot misreport: a wedged session goes on saying
+    // Working, and a manager assigning off the self-report alone hands items to
+    // agents that are not there.
+    static string Quiet(DateTime? lastActivityUtc)
+    {
+        if (lastActivityUtc is not DateTime last) return "--";
+        var quiet = DateTime.UtcNow - last;
+        if (quiet.TotalHours >= 1) return $"{(int)quiet.TotalHours}h{quiet.Minutes:00}";
+        return $"{quiet.Minutes}:{quiet.Seconds:00}";
+    }
+
+    static string Row(string agent, string project, string says, string task,
+        string claim, string ctx, string quiet, string term) =>
+        Fit(agent, 8) + Fit(project, 11) + Fit(says, 15) + Fit(task, 44) +
+        Fit(claim, 26) + Fit(ctx, 6) + Fit(quiet, 8) + term + "\n";
+
+    static string Fit(string s, int width) =>
+        (s.Length > width - 1 ? s[..(width - 2)] + "~" : s).PadRight(width);
 
     static Brush StateBrush(AgentState state) => state switch
     {
@@ -1291,10 +1437,7 @@ public partial class MainWindow : Window
             capturedTab.Project.Agents[capturedIdx].InitPromptOverride ?? capturedTab.Project.InitPromptTemplate);
         btnPanel.Children.Add(btnInit);
 
-        var buttons = tab.Project.PluginButtons.Count > 0
-            ? tab.Project.PluginButtons
-            : ProjectConfig.DefaultPluginButtons;
-        foreach (var pb in buttons)
+        foreach (var pb in tab.Project.PluginButtons)
         {
             var btnColor = ParseColor(pb.Color);
             var btn = MakeBtn(pb.Label, btnColor);

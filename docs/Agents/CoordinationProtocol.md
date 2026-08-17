@@ -93,16 +93,38 @@ agent's directory; reading theirs is fine).
 | `outbox/<file>` | agent | A message you are sending (see Fleet Messages) |
 | `inbox/<file>` | AgentGrid | Messages addressed to you |
 
+The `.agentgrid` pointer file also carries `fleetStatus`: the path of the
+rollup described under **The Fleet Dashboard** below.
+
 ### status.json -- keep it fresh
 
-Write this whenever your activity changes. It drives the status dot and
-task label in the UI, and it is how other agents see what you are doing.
+Write this whenever your activity changes. It drives the status dot in the
+UI, it is your row on the fleet dashboard, and it is how a manager agent
+decides whether you are free to take work.
 
 ```json
-{ "state": "Working", "task": "fixing lexer fuel cap" }
+{ "state": "Working", "task": "fixing lexer fuel cap", "claim": ["codex/compiler/Lexer"] }
 ```
 
 Valid states: `Idle`, `Working`, `Building`, `WaitingForBuild`, `Error`.
+
+`claim` is the ground you are standing on: the paths, files or subsystems
+you are changing. One string or a list of them. It is what keeps two agents
+off the same code -- AgentGrid compares every live claim against every
+other, and when two overlap it tells BOTH of you so you can settle it
+between yourselves with a fleet message. Neither of you is stopped and
+neither is in the wrong; you are simply the two people who did not know.
+
+Three things make the claim worth writing:
+
+- **Write it when you start, not when you finish.** A claim published after
+  the collision is a record of one.
+- **A claim only holds while you say you are on it.** Your claim is ignored
+  while your state is `Idle`, so standing down releases your ground with no
+  extra step, and there is nothing to clean up.
+- **Omitting the field keeps your last claim; an empty list releases it.**
+  So a status write that only updates `task` never silently drops your
+  ground.
 
 ### build-request -- ask for the token
 
@@ -188,6 +210,48 @@ input in your session. Obey it.
    mailbox. AgentGrid clears your grant and hands the token to the
    next agent in line. There are exactly two ways out of a hold: you
    submitted and released, or you released. See rule 8.
+
+## The Fleet Dashboard
+
+Everything above is one agent's mailbox. The **rollup** is the whole fleet
+in one file, written by AgentGrid every second, and its path is the
+`fleetStatus` field of your `.agentgrid`:
+
+```powershell
+$fleet = Get-Content (Get-Content .agentgrid | ConvertFrom-Json).fleetStatus | ConvertFrom-Json
+$fleet.agents | Where-Object { $_.state -eq 'Idle' } | Select-Object agent, contextPercent
+```
+
+Read it; never write it. It carries, for every agent on this Perforce
+main: `state`, `task`, `claim`, `buildState`, who holds the token and who
+is queued behind them, and `conflictsWith`.
+
+**The unit is the Perforce main, not the project.** A fleet larger than one
+grid is split across several AgentGrid project configs that all submit to
+the same main, and they share one rollup, one token and one queue. Every
+agent racing you is in this file.
+
+**Two halves, and they are deliberately not merged.** `state`, `task` and
+`claim` are what an agent SAYS. `terminalRunning`, `contextPercent` and
+`lastActivityUtc` are what AgentGrid OBSERVES, straight off the terminal
+and the Claude Code transcript. A crashed or wedged session goes on saying
+`Working` forever, so a manager that assigns work off the self-report alone
+hands items to agents that are not there. **The honest reading of "idle" is
+a self-reported `Idle` OR a `lastActivityUtc` that has not moved in a long
+time**; the second one needs no cooperation from the agent and cannot be
+stale in the direction that matters.
+
+(`terminalRunning` is what the AgentGrid instance holding the coordinator
+lock can see. If the fleet's terminals were launched from a DIFFERENT
+instance, that field reads `false` for agents that are perfectly alive.
+`lastActivityUtc` does not have this problem: it is read off the transcript
+on disk and is the same for every instance.)
+
+Use it to answer: who is free, who is on the ground I am about to take,
+who is ahead of me in the queue, and who has burned so much context that
+handing them a large item is a waste. It replaces asking the fleet, which
+is the point: a question typed into five terminals costs five agents a turn
+and gets you five answers of varying age.
 
 ## Rules
 

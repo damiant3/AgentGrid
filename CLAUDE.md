@@ -34,6 +34,11 @@ handoff: shelve, record verification truth, write the handoff memory.
 
 ## Docs
 
+- `agentgrid-backlog.md` -- this repo's register of open capabilities.
+  Same rules as the Codex app and quire registers: an entry says what is
+  still missing, a closed entry is DELETED rather than annotated. Read it
+  before deciding AgentGrid is finished; a green run is not the absence
+  of work.
 - `docs/Agents/CoordinationProtocol.md` — the sidecar file protocol
   fleet agents use to request build tokens; AgentGrid implements the
   granting side

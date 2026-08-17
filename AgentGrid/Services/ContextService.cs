@@ -35,13 +35,20 @@ static class ContextService
     static readonly string ProjectsRoot = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude", "projects");
 
-    // Percent of the model's context window in use, or null if the agent has no
-    // readable transcript (never launched, or a layout we no longer recognize).
-    public static int? PercentUsed(string workDir, string model)
+    // Percent of the model's context window in use, and when Claude Code last
+    // wrote to the transcript. Both come off the same directory listing, so ask
+    // once per agent per tick and use the answer for the header AND the fleet
+    // rollup; two callers each doing their own listing meant two a second per
+    // agent for one stat. Either half is null when there is no readable
+    // transcript (never launched, or a layout we no longer recognize).
+    public static (int? Percent, DateTime? LastActivityUtc) Observe(string workDir, string model)
     {
-        var tokens = TokensUsed(workDir);
-        if (tokens is not long t) return null;
-        return (int)(100 * t / WindowFor(model));
+        var newest = NewestTranscript(workDir);
+        if (newest == null) return (null, null);
+
+        var tokens = TokensUsed(workDir, newest);
+        var percent = tokens is long t ? (int)(100 * t / WindowFor(model)) : (int?)null;
+        return (percent, newest.LastWriteTimeUtc);
     }
 
     // Every current Claude model has a 1M context window except Haiku, which has
@@ -50,22 +57,22 @@ static class ContextService
     static long WindowFor(string model) =>
         model.Contains("haiku", StringComparison.OrdinalIgnoreCase) ? 200_000 : 1_000_000;
 
-    static long? TokensUsed(string workDir)
+    static FileInfo? NewestTranscript(string workDir)
     {
         var dir = TranscriptDir(workDir);
         if (dir == null || !Directory.Exists(dir)) return null;
 
-        FileInfo? newest;
         try
         {
-            newest = new DirectoryInfo(dir).GetFiles("*.jsonl")
+            return new DirectoryInfo(dir).GetFiles("*.jsonl")
                 .OrderByDescending(f => f.LastWriteTimeUtc)
                 .FirstOrDefault();
         }
         catch { return null; }
+    }
 
-        if (newest == null) return null;
-
+    static long? TokensUsed(string workDir, FileInfo newest)
+    {
         if (Cache.TryGetValue(workDir, out var hit) &&
             hit.Path == newest.FullName && hit.Written == newest.LastWriteTimeUtc)
             return hit.Tokens;

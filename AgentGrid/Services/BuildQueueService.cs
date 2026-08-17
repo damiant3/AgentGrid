@@ -77,6 +77,19 @@ class BuildQueueService
     // terminal (no-op if the terminal isn't running).
     public Action<string, string>? PostToAgent { get; set; }
 
+    // Set by MainWindow, which owns the terminals: what we can see about an agent
+    // without asking it. Null before it is wired, and for an agent with no slot.
+    public Func<string, AgentObservation?>? ObserveAgent { get; set; }
+
+    // The rollup, rebuilt every tick and published to disk so a manager agent can
+    // read the whole domain in one file instead of walking every mailbox.
+    public FleetStatus? Fleet { get; private set; }
+
+    // Claim overlaps already announced, so a standing collision is reported once
+    // rather than every second. Dropped when the overlap clears, which is what
+    // makes a recurrence announce itself again.
+    readonly HashSet<string> _announcedConflicts = [];
+
     public BuildQueueService(string domain, ProjectConfig project)
     {
         _domain = domain;
@@ -144,6 +157,7 @@ class BuildQueueService
                             coordinationDir = dir,
                             inbox,
                             outbox,
+                            fleetStatus = FleetStatusPath,
                         }, JsonOpts));
             }
             catch { }
@@ -178,6 +192,137 @@ class BuildQueueService
 
         if (IsCoordinator)
             AdmitOldestPending();
+
+        Fleet = BuildFleetView();
+
+        // An observer builds the view (it drives its own dashboard) but does not
+        // publish it: two instances writing the same rollup would interleave, and
+        // only the coordinator's copy knows the real token state.
+        if (IsCoordinator)
+        {
+            AnnounceConflicts(Fleet);
+            WriteFleetStatus(Fleet);
+        }
+    }
+
+    // --- Fleet rollup ---
+
+    FleetStatus BuildFleetView()
+    {
+        var rows = new List<FleetAgent>();
+        var claims = new List<(string Agent, List<string> Claim)>();
+
+        foreach (var project in _projects)
+        foreach (var agent in project.Agents)
+        {
+            if (string.IsNullOrWhiteSpace(agent.Name)) continue;
+
+            var status = _statuses.GetValueOrDefault(agent.Name);
+            var seen = ObserveAgent?.Invoke(agent.Name);
+            var claim = status?.Claim ?? [];
+
+            // A claim only stakes ground while the agent says it is on it. An
+            // Idle agent's last claim is a record of where it WAS, and treating
+            // it as live would have the manager routing work around nobody.
+            if (claim.Count > 0 && status is { State: not AgentState.Idle })
+                claims.Add((agent.Name, claim));
+
+            rows.Add(new FleetAgent(
+                project.Name, agent.Name,
+                status?.State ?? AgentState.Idle, status?.Task, claim, status?.Timestamp,
+                seen?.TerminalRunning ?? false, seen?.ContextPercent, seen?.LastActivityUtc,
+                GetBuildState(agent.Name), []));
+        }
+
+        var conflicts = FindConflicts(claims);
+        for (int i = 0; i < rows.Count; i++)
+            if (conflicts.TryGetValue(rows[i].Agent, out var others))
+                rows[i] = rows[i] with { ConflictsWith = others };
+
+        return new FleetStatus(
+            _domain, DateTime.Now, _currentBuilder, TokenHeldFor?.TotalMinutes,
+            GetQueueOrder(), rows);
+    }
+
+    // Two claims overlap when either contains the other as a path fragment:
+    // "codex/compiler/" and "codex/compiler/Lexer.codex" are the same ground, and
+    // the agent standing on the narrower one is the one who does not know it.
+    static Dictionary<string, IReadOnlyList<string>> FindConflicts(
+        List<(string Agent, List<string> Claim)> claims)
+    {
+        var found = new Dictionary<string, List<string>>();
+
+        for (int a = 0; a < claims.Count; a++)
+        for (int b = a + 1; b < claims.Count; b++)
+        {
+            if (!Overlaps(claims[a].Claim, claims[b].Claim)) continue;
+
+            found.TryAdd(claims[a].Agent, []);
+            found.TryAdd(claims[b].Agent, []);
+            found[claims[a].Agent].Add(claims[b].Agent);
+            found[claims[b].Agent].Add(claims[a].Agent);
+        }
+
+        return found.ToDictionary(kv => kv.Key, kv => (IReadOnlyList<string>)kv.Value);
+    }
+
+    static bool Overlaps(List<string> left, List<string> right)
+    {
+        foreach (var l in left)
+        foreach (var r in right)
+        {
+            var x = Normalize(l);
+            var y = Normalize(r);
+            if (x.Length == 0 || y.Length == 0) continue;
+            if (x.Contains(y, StringComparison.OrdinalIgnoreCase) ||
+                y.Contains(x, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    static string Normalize(string claim) => claim.Trim().Replace('\\', '/').Trim('/');
+
+    void AnnounceConflicts(FleetStatus fleet)
+    {
+        var live = new HashSet<string>();
+
+        foreach (var row in fleet.Agents)
+        foreach (var other in row.ConflictsWith)
+        {
+            var key = string.CompareOrdinal(row.Agent, other) < 0
+                ? $"{row.Agent}|{other}" : $"{other}|{row.Agent}";
+            live.Add(key);
+            if (!_announcedConflicts.Add(key)) continue;
+
+            var mine = string.Join(", ", row.Claim);
+            PostToAgent?.Invoke(row.Agent,
+                $"[AgentGrid coordinator] CLAIM OVERLAP: {other} is working the same ground you claimed " +
+                $"({mine}). Neither of you is wrong and neither of you is stopped -- but one of you is about " +
+                "to redo the other's work or clobber it. Send a fleet message and settle who takes it.");
+        }
+
+        _announcedConflicts.RemoveWhere(k => !live.Contains(k));
+    }
+
+    // Named from the domain, beside the coordinator lock, for the same reason: the
+    // unit is the Perforce main. A fleet split across several project configs is
+    // ONE fleet, and a per-project rollup would show each half only itself.
+    string? FleetStatusPath =>
+        SidecarRoot is string root ? Path.Combine(root, $"{DomainFileName}.fleet.json") : null;
+
+    void WriteFleetStatus(FleetStatus fleet)
+    {
+        if (FleetStatusPath is not string path) return;
+        try
+        {
+            // Replaced, never overwritten in place: agents read this file on their
+            // own schedule and a torn read is a manager acting on half a fleet.
+            var temp = path + ".tmp";
+            File.WriteAllText(temp, JsonSerializer.Serialize(fleet, JsonOpts));
+            File.Move(temp, path, overwrite: true);
+        }
+        catch { }
     }
 
     void PollRelease(string name, string dir)
@@ -259,9 +404,30 @@ class BuildQueueService
             {
                 State = ParseState(ReadString(Find(root, "state"))) ?? previous?.State ?? AgentState.Idle,
                 Task = ReadString(Find(root, "task")) ?? previous?.Task,
+                Claim = ReadStrings(Find(root, "claim", "claims", "owns")) ?? previous?.Claim ?? [],
+                Timestamp = File.GetLastWriteTime(statusFile),
             };
         }
         catch { }
+    }
+
+    // A claim is written as one string or a list of them, because agents write
+    // both. Null (not empty) when the field is absent, so an agent that omits it
+    // keeps the claim it last declared instead of silently releasing its ground.
+    static List<string>? ReadStrings(JsonElement? el)
+    {
+        if (el is not JsonElement v) return null;
+
+        if (v.ValueKind == JsonValueKind.String)
+            return v.GetString() is string s && s.Trim().Length > 0 ? [s.Trim()] : [];
+
+        if (v.ValueKind != JsonValueKind.Array) return null;
+
+        var list = new List<string>();
+        foreach (var item in v.EnumerateArray())
+            if (item.ValueKind == JsonValueKind.String && item.GetString() is string s && s.Trim().Length > 0)
+                list.Add(s.Trim());
+        return list;
     }
 
     static AgentState? ParseState(string? state)
@@ -397,20 +563,23 @@ class BuildQueueService
     // domain so the file on disk says which main it guards
     // ("//Codex/main/..." -> "Codex-main.coordinator"); a Perforce-less project
     // keeps its old "<projectId>.coordinator" name, so existing locks carry over.
-    string? LockPath
+    string? SidecarRoot
     {
         get
         {
             var root = _projects.Select(p => p.SidecarRoot)
                 .FirstOrDefault(r => !string.IsNullOrEmpty(r));
-            if (root == null || !Directory.Exists(root)) return null;
-
-            var name = string.Concat(_domain.Trim('/', '.')
-                .Select(c => char.IsLetterOrDigit(c) || c == '-' || c == '_' ? c : '-'))
-                .Trim('-');
-            return Path.Combine(root, $"{name}.coordinator");
+            return root != null && Directory.Exists(root) ? root : null;
         }
     }
+
+    string DomainFileName =>
+        string.Concat(_domain.Trim('/', '.')
+            .Select(c => char.IsLetterOrDigit(c) || c == '-' || c == '_' ? c : '-'))
+            .Trim('-');
+
+    string? LockPath =>
+        SidecarRoot is string root ? Path.Combine(root, $"{DomainFileName}.coordinator") : null;
 
     void TryAcquireLock()
     {
@@ -648,15 +817,37 @@ class BuildQueueService
         _granting = true;
         try
         {
-            var req = _queue.Peek();
+            // The queue entry is a COPY of a file the agent still owns, and the
+            // protocol says deleting that file is how a queued request is
+            // cancelled. Without this re-check the entry outlives the file: a
+            // request withdrawn at 02:58 was granted at 03:17, parking the token
+            // on an agent with nothing to build while three lanes waited behind
+            // it. Drop it and take the next -- which also covers an agent that
+            // died while queued. (Do NOT "fix" this by deleting the file at
+            // admission instead: the files are left on disk so a coordinator
+            // restart rebuilds real arrival order from their write times.)
+            string? dir;
+            PendingRequest req;
+            while (true)
+            {
+                if (_queue.Count == 0) return;
+                req = _queue.Peek();
+                dir = AgentDir(req.Agent);
+                if (dir != null && File.Exists(FindProtocolFile(dir, "build-request"))) break;
+
+                _queue.Dequeue();
+                PostToAgent?.Invoke(req.Agent,
+                    "[AgentGrid coordinator] WITHDRAWN: your build-request file is gone, so I have " +
+                    "dropped you from the queue and passed the token on. If you still need it, shelve " +
+                    "and drop a new build-request.");
+            }
+
             SetBuilder(req.Agent);
 
             var workDir = AgentWorkDir(req.Agent);
             long head = await GetMainHeadCl(workDir);
             var message = BuildGrantMessage(req, head);
 
-            var dir = AgentDir(req.Agent);
-            if (dir == null) return;
             try
             {
                 var grant = new

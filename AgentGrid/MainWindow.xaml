@@ -44,6 +44,10 @@
                             Background="#2A4A5A" Foreground="White" BorderBrush="#444"
                             FontSize="11"
                             ToolTip="Timestamped agent state changes, build queue moves, and coordinator messages."/>
+                    <Button x:Name="BtnDashboard" Content="Dashboard" Margin="2" Padding="14,3"
+                            Background="#2A5A4A" Foreground="White" BorderBrush="#444"
+                            FontSize="11"
+                            ToolTip="Every agent on this Perforce main: what it says it is doing, what AgentGrid can see, and where claims overlap."/>
 
                     <!-- Who holds the build token, for how long, and who is waiting. -->
                     <TextBlock x:Name="TxtQueue" Foreground="#AAA" FontSize="11"
