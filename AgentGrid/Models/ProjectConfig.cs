@@ -22,6 +22,7 @@ public class ProjectConfig
     public string BaseDirectory { get; set; } = "";
     public WorkspaceStrategy DefaultStrategy { get; set; } = WorkspaceStrategy.AutoDetect;
     public string InitPromptTemplate { get; set; } = DefaultInitPrompt;
+    public string ParkPromptTemplate { get; set; } = DefaultParkPrompt;
     public string SidecarRoot { get; set; } = "";
     public int AgentCount { get; set; } = 4;
     public bool IsArchived { get; set; }
@@ -62,6 +63,25 @@ public class ProjectConfig
     public const string DefaultInitPrompt =
         "Hello! Please read CLAUDE.md, check your memory for handoff instructions, " +
         "review any stale handoffs, and report ready status.";
+
+    // Sent to every running agent by the toolbar's Park Fleet button, before the
+    // human steps away. The point is to spend the fleet's context while its prompt
+    // caches are still WARM: compacting now costs a cached read and leaves each
+    // agent small, so the first turn after the break re-sends tens of thousands of
+    // tokens instead of hundreds of thousands. Compacting after the wake would pay
+    // the full uncached read first and save nothing on the turn that hurt.
+    //
+    // Two constraints on anything written here, both load-bearing:
+    //
+    // - It must be ONE LINE. A body with a line break can submit at the break and
+    //   send its tail as a second prompt (see GRID-3 in agentgrid-backlog.md).
+    // - A slash command only runs as one when the line STARTS with it, so the
+    //   guidance rides as arguments to /compact rather than as a sentence before
+    //   it. "Write your state, then /compact" is read as prose and compacts
+    //   nothing.
+    public const string DefaultParkPrompt =
+        "/compact Preserve exactly: what is shelved and its CL number, what is " +
+        "mid-gate, the next action you intended to take, and any claim you hold.";
 }
 
 public class PluginButton

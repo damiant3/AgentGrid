@@ -40,6 +40,11 @@
                             Background="#3A5F3A" Foreground="White" BorderBrush="#444" FontSize="11"/>
                     <Button x:Name="BtnKillAll" Content="Kill All" Margin="2" Padding="14,3"
                             Background="#8B0000" Foreground="White" BorderBrush="#444" FontSize="11"/>
+                    <!-- Spend the fleet's context while its caches are still warm.
+                         Cheap now, and it makes the first turn after the break cheap too. -->
+                    <Button x:Name="BtnParkAll" Content="Park Fleet" Margin="2" Padding="14,3"
+                            Background="#3A4A6A" Foreground="White" BorderBrush="#444" FontSize="11"
+                            ToolTip="Compact every running agent before you step away, while their prompt caches are still warm. Editable per project in Edit Project."/>
                     <Button x:Name="BtnLog" Content="Log" Margin="12,2,2,2" Padding="14,3"
                             Background="#2A4A5A" Foreground="White" BorderBrush="#444"
                             FontSize="11"

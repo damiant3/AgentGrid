@@ -6,6 +6,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -109,6 +110,20 @@ public partial class MainWindow : Window
     // protocol rule 8 says to do WITHOUT the token, and is starving the others.
     static readonly TimeSpan LongHold = TimeSpan.FromMinutes(30);
 
+    static readonly Brush HeldBrush = MakeFrozenBrush(0xCC, 0x88, 0x33);
+
+    static readonly Brush ColdBrush = MakeFrozenBrush(0x6A, 0x9E, 0xC8);
+
+    // Longer than the longest prompt-cache TTL, so past this an agent's context is
+    // certainly no longer cached and its next turn re-sends the whole thing as
+    // fresh input. AgentGrid cannot observe a cache directly; the transcript's
+    // write time is the proxy, and a sound one, because a turn is the single event
+    // that both writes that file and refreshes the cache.
+    static readonly TimeSpan ColdAfter = TimeSpan.FromHours(1);
+
+    static bool IsCold(DateTime? lastActivityUtc) =>
+        lastActivityUtc is DateTime t && DateTime.UtcNow - t >= ColdAfter;
+
     static readonly Brush ContextIdleBrush = MakeFrozenBrush(0x99, 0x99, 0x99);
     static readonly Brush ContextHalfBrush = MakeFrozenBrush(0xE0, 0xC0, 0x30);
     static readonly Brush ContextFullBrush = MakeFrozenBrush(0xFF, 0x6A, 0x00);
@@ -125,6 +140,7 @@ public partial class MainWindow : Window
         BtnLaunchAll.Click += (_, _) => LaunchAll(resume: false);
         BtnResumeAll.Click += (_, _) => LaunchAll(resume: true);
         BtnKillAll.Click += (_, _) => ConfirmKillAll();
+        BtnParkAll.Click += (_, _) => ConfirmParkFleet();
         BtnEditProject.Click += (_, _) => EditProject();
         BtnArchivedProjects.Click += (_, _) => ShowArchivedProjects();
         BtnLog.Click += (_, _) => ShowLog();
@@ -677,7 +693,9 @@ public partial class MainWindow : Window
             var pending = _heldForAgent.TryGetValue(agentName, out var list) ? list : _heldForAgent[agentName] = [];
             pending.Add(message);
             ShowHeldCount(agentName, pending.Count);
-            AppendLog(agentName, $"(HELD -- you are composing) {message}");
+            var why = _wakeHeld.Contains(agentName)
+                ? "context cache cold since wake" : "text in this agent's prompt";
+            AppendLog(agentName, $"(HELD -- {why}) {message}");
             return;
         }
 
@@ -750,6 +768,13 @@ public partial class MainWindow : Window
 
     void PollAgentStates()
     {
+        // BEFORE anything that can post to an agent: a wake fans grants, fleet
+        // messages and claim-overlap notices into every terminal at once, and each
+        // one of those lands on an expired prompt cache.
+        var now = DateTime.Now;
+        if (now - _lastTick >= WakeGap) HoldForWake(now - _lastTick);
+        _lastTick = now;
+
         // BEFORE the queues poll: their rollup reads this tick's observations
         // through ObserveAgent, and a stale one would publish a terminal that has
         // since died as running.
@@ -824,7 +849,8 @@ public partial class MainWindow : Window
 
         if (_dashWindow != null)
             UpdateDashboard();
-            SyncComposeFonts();
+
+        RefreshPendingInput();
     }
 
     // Everything we can see about each agent without asking it, taken once a tick
@@ -1043,15 +1069,19 @@ public partial class MainWindow : Window
         UpdateDashboard();
     }
 
+    // Built as inlines rather than one string so the QUIET cell can carry its own
+    // colour. After a break the question this window is opened to answer is which
+    // agents have gone cold, because those are the ones whose next turn re-sends
+    // their whole context -- and QUIET is already the figure that says so.
     void UpdateDashboard()
     {
         if (_dashText == null) return;
 
-        var sb = new System.Text.StringBuilder();
+        _dashText.Inlines.Clear();
         foreach (var queue in _queues.Values)
         {
             if (queue.Fleet is not FleetStatus fleet) continue;
-            if (sb.Length > 0) sb.Append('\n');
+            if (_dashText.Inlines.Count > 0) Plain("\n");
 
             var role = queue.IsCoordinator ? "coordinator" : $"observer -- coordinated by {queue.CoordinatedBy}";
             // A project with no P4MainPath has its own id for a domain, which
@@ -1059,37 +1089,56 @@ public partial class MainWindow : Window
             var heading = fleet.Domain.Contains('/')
                 ? fleet.Domain
                 : string.Join(" + ", fleet.Agents.Select(a => a.Project).Distinct());
-            sb.Append($"{heading}    ({role})\n");
+            Plain($"{heading}    ({role})\n");
 
             var holder = fleet.TokenHolder;
             var waiting = fleet.Queue.Where(n => n != holder).ToList();
-            sb.Append(holder == null
-                ? "build token: free\n\n"
+            Plain(holder == null
+                ? "build token: free\n"
                 : $"build token: {holder} {fleet.TokenHeldMinutes ?? 0:0.0}m" +
-                  (waiting.Count > 0 ? $"   queued: {string.Join(" > ", waiting)}" : "") + "\n\n");
+                  (waiting.Count > 0 ? $"   queued: {string.Join(" > ", waiting)}" : "") + "\n");
 
-            sb.Append(Row("AGENT", "PROJECT", "SAYS", "SEEN", "TASK", "CLAIM", "CTX", "QUIET", "TERM"));
+            var cold = fleet.Agents.Where(a => IsCold(a.LastActivityUtc)).Select(a => a.Agent).ToList();
+            if (cold.Count > 0)
+                Coloured($"cold ({cold.Count}): {string.Join(", ", cold)}" +
+                         "   -- waking each re-sends its whole context uncached\n", ColdBrush);
+            Plain("\n");
+
+            Plain(Row("AGENT", "PROJECT", "SAYS", "SEEN", "TASK", "CLAIM", "CTX", "QUIET", "TERM"));
             foreach (var a in fleet.Agents)
-                sb.Append(Row(
-                    a.Agent,
-                    a.Project,
-                    a.BuildState is AgentState.Building or AgentState.WaitingForBuild
-                        ? a.BuildState.ToString() : a.State.ToString(),
-                    Seen(a),
-                    a.Task ?? "--",
-                    a.Claim.Count > 0 ? string.Join(" ", a.Claim) : "--",
-                    a.ContextPercent is int p ? $"{p}%" : "--",
-                    Quiet(a.LastActivityUtc),
-                    a.TerminalRunning ? "up" : "down"));
+                AppendAgentRow(a);
 
             foreach (var a in fleet.Agents)
                 foreach (var other in a.ConflictsWith)
                     if (string.CompareOrdinal(a.Agent, other) < 0)
-                        sb.Append($"\n!  claim overlap: {a.Agent} <-> {other}   ({string.Join(" ", a.Claim)})");
+                        Plain($"\n!  claim overlap: {a.Agent} <-> {other}   ({string.Join(" ", a.Claim)})");
         }
 
-        _dashText.Text = sb.Length == 0 ? "No fleet yet." : sb.ToString();
+        if (_dashText.Inlines.Count == 0) Plain("No fleet yet.");
     }
+
+    void AppendAgentRow(FleetAgent a)
+    {
+        Plain(Fit(a.Agent, 8) + Fit(a.Project, 11) +
+              Fit(a.BuildState is AgentState.Building or AgentState.WaitingForBuild
+                  ? a.BuildState.ToString() : a.State.ToString(), 15) +
+              Fit(Seen(a), 9) +
+              Fit(a.Task ?? "--", 40) +
+              Fit(a.Claim.Count > 0 ? string.Join(" ", a.Claim) : "--", 26) +
+              Fit(a.ContextPercent is int p ? $"{p}%" : "--", 6));
+
+        var quiet = Fit(Quiet(a.LastActivityUtc), 8);
+        if (IsCold(a.LastActivityUtc)) Coloured(quiet, ColdBrush); else Plain(quiet);
+
+        Plain((a.TerminalRunning ? "up" : "down") + "\n");
+    }
+
+    // A Run with no Foreground inherits the TextBlock's, which is what every cell
+    // but a cold QUIET wants.
+    void Plain(string text) => _dashText!.Inlines.Add(new Run(text));
+
+    void Coloured(string text, Brush brush) =>
+        _dashText!.Inlines.Add(new Run(text) { Foreground = brush });
 
     // The observed half of "idle", which the agent cannot misreport: true when its
     // last turn ended, so it is sitting at the prompt. Kept separate from TERM
@@ -1426,6 +1475,26 @@ public partial class MainWindow : Window
         DockPanel.SetDock(contextText, Dock.Left);
         header.Children.Add(contextText);
 
+        // Coordinator messages waiting on this agent's prompt to clear. Docked
+        // Left with the dot and the context figure, in fixed space: it is a nag
+        // and it must not be the thing that gets ellipsized away.
+        var heldText = new TextBlock
+        {
+            Foreground = HeldBrush, FontSize = 11, FontWeight = FontWeights.Bold,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(8, 0, 0, 0),
+            Visibility = Visibility.Collapsed,
+            Cursor = Cursors.Hand,
+            // A TextBlock with a null Background hit-tests only on its glyphs, so
+            // the click lands on the gaps between letters and nowhere else.
+            Background = Brushes.Transparent,
+            ToolTip = "Messages waiting on this agent. Click to deliver -- if its "
+                    + "session has gone cold that costs a full re-send of its context.",
+        };
+        heldText.MouseLeftButtonDown += (_, _) => ReleaseWakeHold(name);
+        DockPanel.SetDock(heldText, Dock.Left);
+        header.Children.Add(heldText);
+
         var label = new TextBlock
         {
             Text = $"  {name.ToUpper()}  --  {dir}",
@@ -1487,18 +1556,13 @@ public partial class MainWindow : Window
             Background = new SolidColorBrush(Color.FromRgb(0x0C, 0x0C, 0x0C)),
         };
 
-        var (composeBar, composeBox, heldText) = MakeComposeBar(name, color, capturedTab, capturedIdx);
-
         var innerGrid = new Grid();
         innerGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         innerGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        innerGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         Grid.SetRow(header, 0);
         Grid.SetRow(hostBorder, 1);
-        Grid.SetRow(composeBar, 2);
         innerGrid.Children.Add(header);
         innerGrid.Children.Add(hostBorder);
-        innerGrid.Children.Add(composeBar);
 
         var accentBrush = new SolidColorBrush(color);
         accentBrush.Freeze();
@@ -1513,17 +1577,14 @@ public partial class MainWindow : Window
         };
 
         var slot = new AgentSlot(name, dir, color, hostBorder, frame, null, IntPtr.Zero,
-            statusDot, contextText, btnCancelBuild, AgentState.Idle, composeBox, heldText, composeBar);
+            statusDot, contextText, btnCancelBuild, AgentState.Idle, heldText);
         tab.Slots.Add(slot);
 
         // The terminal is a native child window, so WPF layout does NOT move it:
         // it keeps whatever rect it was last given and paints over any WPF content
         // that has since moved under it. Anything that resizes the host has to
-        // reposition it, and the compose bar growing with the terminal's font is
-        // one such thing -- the bar reached 33 px, the host shrank, the terminal
-        // did not, and it painted over the top 13 px of the box the human was
-        // typing into. Hooking the host rather than the window's own resize keeps
-        // that true for every future cause.
+        // reposition it, so the reposition hangs off the host's own size rather
+        // than the window's.
         hostBorder.SizeChanged += (_, _) => RepositionSlot(capturedTab, capturedIdx);
 
         btnLaunch.Click += (_, _) => LaunchAgent(capturedTab, capturedIdx, resume: false);
@@ -1539,223 +1600,139 @@ public partial class MainWindow : Window
         Margin = new Thickness(4, 4, 4, 4),
     };
 
-    // Compose here rather than typing into the terminal. Everything AgentGrid
-    // sends goes through InputService's single global send gate, so a prompt
-    // written here cannot interleave with a coordinator message; two characters
-    // streams landing in one Windows Terminal input line is exactly what typing
-    // directly into the terminal risks, and it is not detectable afterwards.
-    (Border Bar, TextBox Box, TextBlock Held) MakeComposeBar(
-        string name, Color accent, ProjectTabState tab, int idx)
+    // A coordinator message typed into a terminal the human is mid-sentence in
+    // interleaves with what they are typing, and neither half is recoverable. So
+    // hold it while there is text sitting in that agent's Claude Code prompt and
+    // deliver when the prompt clears -- by being submitted or emptied, which are
+    // the same event here. Safe to defer because the typed copy is only the
+    // convenient half: the build-grant and inbox files land on disk regardless.
+    //
+    // There is deliberately NO timeout. A pinned message is shown in the slot
+    // header until it moves, and the human releasing the pin IS the timeout --
+    // the same rule the build token is held under.
+    readonly Dictionary<string, List<string>> _heldForAgent = [];
+
+    // Last read of each running terminal's prompt, taken off the UI thread by
+    // RefreshPendingInput. Absent means unreadable, which delivers: an unreadable
+    // prompt is not evidence of a human typing into it, and a message that is
+    // never typed is the worse failure.
+    readonly Dictionary<string, bool> _pendingInput = [];
+
+    // The second reason to hold, and the expensive one. Sleep expires every Claude
+    // session's prompt cache, and the first turn after that re-sends the agent's
+    // ENTIRE context as fresh input -- a fleet five agents deep is millions of
+    // tokens spent to say hello. So a wake types nothing into anyone until the
+    // human spends that agent himself. Nothing is lost by waiting: the durable
+    // half of every notification (the build-grant and inbox files) lands on disk
+    // either way, which is the same reason the prompt hold above is safe.
+    readonly HashSet<string> _wakeHeld = [];
+
+    // A gap at least this long means the cheapest prompt cache (5 minutes) is
+    // certainly gone. Leaning towards holding is deliberate: a held message costs
+    // latency and is one click from delivery, an unheld one costs a full uncached
+    // re-send of a context that can run to hundreds of thousands of tokens.
+    static readonly TimeSpan WakeGap = TimeSpan.FromMinutes(5);
+    DateTime _lastTick = DateTime.Now;
+
+    // The poll timer does not tick while the machine is suspended, so a gap in it
+    // IS the sleep. Nothing else has to be subscribed to, and unlike
+    // PowerModeChanged this also catches hibernate and a box that was simply
+    // wedged. It does NOT catch a machine left awake and idle -- the caches die
+    // there too, and the dashboard's QUIET column is what shows that.
+    void HoldForWake(TimeSpan gap)
     {
-        // No FontSize here or on the box: both inherit it from the bar Border, so
-        // SyncComposeFonts only has to set one property to move the whole line.
-        var prompt = new TextBlock
-        {
-            Text = $"{name} >",
-            Foreground = new SolidColorBrush(accent),
-            FontFamily = ComposeFont,
-            FontWeight = FontWeights.Bold,
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(6, 0, 6, 0),
-        };
-        DockPanel.SetDock(prompt, Dock.Left);
+        var held = new List<string>();
+        foreach (var tab in _tabs.Values)
+            foreach (var slot in tab.Slots)
+                if (slot.Hwnd != IntPtr.Zero && _wakeHeld.Add(slot.Name))
+                    held.Add(slot.Name);
 
-        var held = new TextBlock
-        {
-            Foreground = new SolidColorBrush(Color.FromRgb(0xCC, 0x88, 0x33)),
-            FontSize = 11, VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(6, 0, 0, 0),
-            Visibility = Visibility.Collapsed,
-        };
-        DockPanel.SetDock(held, Dock.Right);
-
-        // Tighter than MakeBtn's default, which is sized for the slot header. Left
-        // alone, the button and not the text is what sets the bar's height.
-        var send = MakeBtn("Send", accent);
-        send.Padding = new Thickness(8, 0, 8, 0);
-        send.Margin = new Thickness(3, 1, 0, 1);
-        DockPanel.SetDock(send, Dock.Right);
-
-        var box = new TextBox
-        {
-            Background = new SolidColorBrush(Color.FromRgb(0x18, 0x18, 0x18)),
-            Foreground = new SolidColorBrush(Color.FromRgb(0xEE, 0xEE, 0xEE)),
-            CaretBrush = new SolidColorBrush(Color.FromRgb(0xEE, 0xEE, 0xEE)),
-            BorderBrush = new SolidColorBrush(Color.FromRgb(0x44, 0x44, 0x44)),
-            BorderThickness = new Thickness(1),
-            Padding = new Thickness(4, 0, 4, 1),
-            FontFamily = ComposeFont,
-            AcceptsReturn = true, TextWrapping = TextWrapping.Wrap,
-            // Bounded, and low. The bar sits in an Auto grid row, so an unbounded
-            // box makes the compose area bid for whatever its wrapped text wants:
-            // at a zoomed-in font size that measured 77 px for one line of prose,
-            // taken out of the terminal, and clipped outright when the quadrant
-            // could not spare it. Past this it scrolls internally instead.
-            MinLines = 1, MaxLines = 2,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            VerticalAlignment = VerticalAlignment.Center,
-            ToolTip = "Enter sends. Shift+Enter starts a new line. " +
-                      "Coordinator messages to this agent are held while there is text here.",
-        };
-
-        void Send()
-        {
-            var text = box.Text.Trim();
-            if (text.Length == 0) return;
-            if (tab.Slots[idx].Hwnd == IntPtr.Zero)
-            {
-                AppendLog($"{tab.Project.Name}/{name}", "(NOT SENT -- terminal not running)");
-                return;
-            }
-            SendTextToAgent(tab, idx, text);
-            box.Clear();
-        }
-
-        // Clearing the box is as much a release as sending is: the human has
-        // stopped composing either way, and a held message must not wait for a
-        // send that is never coming.
-        box.TextChanged += (_, _) =>
-        {
-            if (box.Text.Trim().Length == 0) FlushHeld(name);
-        };
-
-        send.Click += (_, _) => Send();
-        box.PreviewKeyDown += (_, e) =>
-        {
-            if (e.Key != Key.Enter || (Keyboard.Modifiers & ModifierKeys.Shift) != 0) return;
-            e.Handled = true;
-            Send();
-        };
-
-        var bar = new DockPanel { LastChildFill = true };
-        bar.Children.Add(prompt);
-        bar.Children.Add(held);
-        bar.Children.Add(send);
-        bar.Children.Add(box);
-
-        var border = new Border
-        {
-            Background = new SolidColorBrush(Color.FromRgb(0x0C, 0x0C, 0x0C)),
-            Padding = new Thickness(2, 0, 3, 0),
-            Child = bar,
-        };
-        SetComposeFontSize(border, DefaultComposeFontSize);
-
-        return (border, box, held);
+        AppendLog("wake", held.Count == 0
+            ? $"{FormatGap(gap)} gap in the poll timer; no agents running"
+            : $"{FormatGap(gap)} gap in the poll timer, so every context cache is cold. " +
+              $"Holding messages for {string.Join(", ", held)} until each is spent " +
+              "(type into it, or click its HELD badge).");
     }
 
-    static readonly FontFamily ComposeFont = new("Cascadia Mono, Consolas, Courier New");
+    static string FormatGap(TimeSpan gap) =>
+        gap.TotalHours >= 1 ? $"{(int)gap.TotalHours}h{gap.Minutes:00}m" : $"{gap.Minutes}m";
 
-    // Only until the first measurement lands, which is within a tick of the
-    // terminal being embedded.
-    const double DefaultComposeFontSize = 12;
-
-    // A Border is not a Control and so has no FontSize of its own, but FontSize
-    // is an INHERITED dependency property: set on any element it flows down to
-    // every descendant that has not set its own. That is what lets one write here
-    // move the prompt and the box together.
-    static void SetComposeFontSize(Border bar, double size) =>
-        bar.SetValue(System.Windows.Documents.TextElement.FontSizeProperty, size);
-
-    static double ComposeFontSize(Border bar) =>
-        (double)bar.GetValue(System.Windows.Documents.TextElement.FontSizeProperty);
-
-    // Keep each compose box's text the size of the terminal text above it, so it
-    // reads as part of that pane rather than as a control bolted under it. The
-    // terminal's rendered row height is the only live measure of its zoom
-    // (TerminalMetrics explains why), and it is read off the UI thread because
-    // the first read into a terminal costs tens of milliseconds.
-    bool _measuringFonts;
-    int _fontTick;
-
-    void SyncComposeFonts()
+    // The human deciding to spend this agent. Lifts ONLY the wake hold: text
+    // sitting in the prompt still holds the message, because typing over what he
+    // is mid-sentence in is the failure the other hold exists to prevent.
+    void ReleaseWakeHold(string agentName)
     {
-        if (_measuringFonts || ++_fontTick % 2 != 0) return;
+        if (!_wakeHeld.Remove(agentName)) return;
+        FlushHeld(agentName);
+    }
 
-        var targets = new List<(Border Bar, IntPtr Hwnd)>();
+    bool HoldFor(string agentName) =>
+        _wakeHeld.Contains(agentName) || _pendingInput.GetValueOrDefault(agentName);
+
+    // One UIA pass over the running terminals per tick. Off the UI thread: the
+    // first read into a terminal costs ~45 ms (TerminalMetrics explains why), and
+    // paying that on the dispatcher would stutter the whole grid.
+    bool _readingPrompts;
+
+    void RefreshPendingInput()
+    {
+        if (_readingPrompts) return;
+
+        var targets = new List<(string Name, IntPtr Hwnd)>();
         foreach (var tab in _tabs.Values)
             foreach (var slot in tab.Slots)
                 if (slot.Hwnd != IntPtr.Zero)
-                    targets.Add((slot.ComposeBar, slot.Hwnd));
+                    targets.Add((slot.Name, slot.Hwnd));
+
+        // A terminal that has gone away cannot be pinning anything, and leaving a
+        // stale true behind would hold its next launch's messages forever.
+        foreach (var name in _pendingInput.Keys.ToList())
+            if (!targets.Any(t => t.Name == name))
+                _pendingInput.Remove(name);
+
+        // Same for the wake hold, and for a second reason: the session whose cache
+        // went cold died with that terminal, so holding its successor's messages
+        // would be charging a relaunched agent for a break it never took.
+        _wakeHeld.RemoveWhere(n => !targets.Any(t => t.Name == n));
 
         if (targets.Count == 0) return;
 
-        // A UI-thread read, so it is taken here and not in the task.
-        var perDip = VisualTreeHelper.GetDpi(this).PixelsPerDip;
-        var advance = ComposeAdvanceRatio;
-        if (advance <= 0) return;
-
-        _measuringFonts = true;
+        _readingPrompts = true;
         System.Threading.Tasks.Task.Run(() =>
         {
-            var widths = targets.Select(t => TerminalMetrics.CellWidth(t.Hwnd)).ToList();
+            var reads = targets.Select(t => (t.Name, Pending: TerminalMetrics.PendingInput(t.Hwnd))).ToList();
 
             Dispatcher.BeginInvoke(() =>
             {
-                for (int i = 0; i < targets.Count; i++)
+                foreach (var (name, pending) in reads)
                 {
-                    if (widths[i] is not double cellPixels) continue;
+                    if (pending is not bool pinned)
+                    {
+                        _pendingInput.Remove(name);
+                        FlushHeld(name);
+                        continue;
+                    }
 
-                    // Cell width is physical pixels of one advance; FontSize is
-                    // device-independent and an EM size, so both conversions are
-                    // needed or the box tracks the zoom at the wrong scale.
-                    var size = cellPixels / perDip / advance;
-                    if (size is < 6 or > 32) continue;
-                    if (Math.Abs(ComposeFontSize(targets[i].Bar) - size) < 0.4) continue;
+                    // Text appearing in a cold agent's prompt is the human
+                    // choosing to spend it, so it ends the wake hold. The pin then
+                    // holds the message the ordinary way until the line is sent,
+                    // which is when delivery has become free anyway.
+                    if (pinned && !_pendingInput.GetValueOrDefault(name))
+                        _wakeHeld.Remove(name);
 
-                    SetComposeFontSize(targets[i].Bar, size);
+                    _pendingInput[name] = pinned;
+                    if (!pinned) FlushHeld(name);
                 }
-                _measuringFonts = false;
+                _readingPrompts = false;
             });
         });
     }
 
-    // Advance width of the compose font as a fraction of its em size, taken from
-    // the font itself rather than written down: it is the other half of the cell
-    // width conversion, and a constant here would silently be wrong the moment
-    // the font stack resolves to Consolas instead of Cascadia Mono.
-    static double ComposeAdvanceRatio
-    {
-        get
-        {
-            if (_advanceRatio is double cached) return cached;
-
-            double ratio = 0;
-            try
-            {
-                if (new Typeface(ComposeFont, FontStyles.Normal, FontWeights.Normal, FontStretches.Normal)
-                        .TryGetGlyphTypeface(out var glyphs) &&
-                    glyphs.CharacterToGlyphMap.TryGetValue('M', out var index))
-                    ratio = glyphs.AdvanceWidths[index];
-            }
-            catch { }
-
-            _advanceRatio = ratio;
-            return ratio;
-        }
-    }
-
-    static double? _advanceRatio;
-
-    // A coordinator message typed into a terminal the human is mid-sentence in
-    // interleaves with what they are typing, and neither half is recoverable. So
-    // hold it while their compose box has text and deliver when they send or
-    // clear. Safe to defer because the typed copy is only the convenient half:
-    // the build-grant and inbox files land on disk regardless of this.
-    readonly Dictionary<string, List<string>> _heldForAgent = [];
-
-    bool HoldFor(string agentName)
-    {
-        foreach (var tab in _tabs.Values)
-        {
-            var idx = tab.Slots.FindIndex(s => s.Name == agentName);
-            if (idx >= 0) return tab.Slots[idx].Compose.Text.Trim().Length > 0;
-        }
-        return false;
-    }
-
+    // Guarded on HoldFor rather than on the caller's one reason, so a message
+    // held for BOTH reasons is not released by either one clearing alone.
     void FlushHeld(string agentName)
     {
+        if (HoldFor(agentName)) return;
         if (!_heldForAgent.TryGetValue(agentName, out var pending) || pending.Count == 0) return;
         _heldForAgent.Remove(agentName);
         ShowHeldCount(agentName, 0);
@@ -1771,7 +1748,7 @@ public partial class MainWindow : Window
             var idx = tab.Slots.FindIndex(s => s.Name == agentName);
             if (idx < 0) continue;
             var label = tab.Slots[idx].HeldText;
-            label.Text = count == 1 ? "1 held" : $"{count} held";
+            label.Text = count == 1 ? "1 HELD" : $"{count} HELD";
             label.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
             return;
         }
@@ -1802,6 +1779,44 @@ public partial class MainWindow : Window
         {
             LaunchAgent(tab, i, resume);
             await System.Threading.Tasks.Task.Delay(800);
+        }
+    }
+
+    // The cheap half of the break. Compacting an agent costs a read of its context
+    // at the CACHED price and leaves it small, so the first turn after the break
+    // re-sends a compacted context instead of a full one. Doing this on the way
+    // back instead would pay the uncached read first and save nothing.
+    //
+    // Sent with SendTextToAgent, deliberately bypassing the message hold: the hold
+    // exists to stop the COORDINATOR typing over the human, and this is the human.
+    // It clears any wake hold for the same reason -- he is spending these agents.
+    void ConfirmParkFleet()
+    {
+        if (_activeTabId == null || !_tabs.TryGetValue(_activeTabId, out var tab)) return;
+
+        var running = Enumerable.Range(0, tab.Slots.Count)
+            .Where(i => tab.Slots[i].Hwnd != IntPtr.Zero).ToList();
+        if (running.Count == 0) return;
+
+        var names = string.Join(", ", running.Select(i => tab.Slots[i].Name));
+        if (MessageBox.Show(
+                $"Compact {running.Count} running agent(s) now?\n\n{names}\n\n" +
+                "Each loses the detail of its session and keeps a summary, so do this " +
+                "on the way out rather than mid-task.",
+                "Park Fleet", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+            return;
+
+        // A project saved with the box emptied would otherwise send a bare Enter to
+        // every agent, which looks exactly like a park that did nothing.
+        var prompt = string.IsNullOrWhiteSpace(tab.Project.ParkPromptTemplate)
+            ? ProjectConfig.DefaultParkPrompt
+            : tab.Project.ParkPromptTemplate;
+
+        foreach (var i in running)
+        {
+            ReleaseWakeHold(tab.Slots[i].Name);
+            SendTextToAgent(tab, i, prompt);
+            AppendLog($"{tab.Project.Name}/{tab.Slots[i].Name}", "parked (park prompt sent)");
         }
     }
 

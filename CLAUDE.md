@@ -76,6 +76,8 @@ handoff: shelve, record verification truth, write the handoff memory.
   (`SendText`) and focuses them (`FocusTerminal`)
 - `Services/ContextService.cs` — how full each agent's context window is,
   read from its Claude Code transcript (see Context Readout below)
+- `Services/TerminalMetrics.cs` — whether the human has text sitting unsent
+  in an agent's prompt (see Message Holding below)
 - `Services/Promote.cs` — in-app dev-to-stable promote (see Deployment)
 - `ProjectSetupWindow` / `ProjectEditWindow` — project creation and edit
   dialogs
@@ -333,6 +335,114 @@ Two things to keep true:
   are gated on the file's write time -- five agents times a multi-MB
   transcript on a 1 s timer is otherwise megabytes per second of pointless IO
   on the UI thread.
+
+### Message Holding
+
+A coordinator message typed into a terminal the human is mid-sentence in
+interleaves with what they are typing, and neither half is recoverable. So a
+message to an agent whose Claude Code prompt already holds text is HELD, and
+typed when that prompt clears -- submitted or emptied, which are the same
+event here. The slot header shows `N HELD` in amber until it moves.
+
+`TerminalMetrics.PendingInput` answers it off the terminal itself, with no
+control of our own for the human to remember to use. Claude Code's input box
+is readable through UIA's TextPattern: `❯ some text` is a pin, a bare `❯` is
+not, and an agent working a tool call renders no box at all. This replaced a
+compose box docked under each terminal, which cost a row of every quadrant,
+was easy to forget, and whose height changes desynced the embedded terminal
+from its host.
+
+Three things to keep true:
+
+- **An unreadable prompt DELIVERS.** A message that is never typed is a worse
+  failure than one typed a beat early, so a terminal UIA cannot read is not
+  treated as pinned. Same principle as the blank context figure, opposite
+  direction, because the costs are not symmetric.
+- **The prompt search is bounded to the last few lines.** With no box on
+  screen an unbounded scan walks up into scrollback and reads a quoted `> `
+  out of some tool's output as a pin.
+- **There is no timeout, and the header is why.** The human releasing the pin
+  is the timeout, the same rule the build token is held under.
+
+## Cold Contexts: Waking and Parking
+
+An agent's conversation IS its prompt, so the price of its next turn is set by
+whether that conversation is still cached. While it is, a turn re-reads it at
+the cached rate; once the cache expires, the next turn re-sends the whole thing
+as fresh input. For a fleet five agents deep in a run, that is millions of
+tokens to say hello, and it is charged for the FIRST turn after the expiry
+whatever that turn happens to be.
+
+That last clause is the one that decides the design, and it is what makes the
+obvious fix wrong: **compacting on the way back does not avoid the cost, it
+pays it.** `/compact` is a turn, and one that must read the entire transcript.
+Compacting is worth doing on the way OUT, while the cache is still warm, which
+is the whole of Park Fleet below.
+
+Three mechanisms, all of them about the same arithmetic.
+
+### The wake hold
+
+`MainWindow.PollAgentStates` compares wall-clock against the previous tick. The
+1 s timer does not fire while the machine is suspended, so **a gap in it IS the
+sleep** -- nothing to subscribe to, and it catches hibernate and a merely wedged
+box, neither of which `PowerModeChanged` reports. Past `WakeGap` (5 minutes, the
+shortest cache TTL, so a gap that long means the cheapest cache is certainly
+gone) every running agent is added to `_wakeHeld`.
+
+That is the second reason `HoldFor` can be true, and it composes with the
+prompt pin above rather than replacing it: `FlushHeld` is guarded on `HoldFor`
+itself, so a message held for both reasons is not released by either one
+clearing alone. It matters because a wake is exactly when the coordinator
+fans grants, fleet messages and overlap notices into every terminal at once,
+and each of those would land on an expired cache without the human asking for
+any of it.
+
+A wake hold ends when the human spends that agent, which is either text
+appearing in its prompt (he is typing into it) or a click on the `N HELD`
+badge. The badge lifts ONLY the wake hold: with text in the prompt the message
+still waits, because typing over him is the failure the pin exists for.
+
+- **The hold is bounded to what is TYPED, and that is why holding is safe.**
+  The durable half of every notification -- the `build-grant` file, the inbox
+  copy -- lands on disk either way.
+- **There is no timeout here either**, for the same reason as the pin.
+- **A queued agent's GO can be held by this.** He is at the machine when it
+  happens and the badge is on screen, so it is one click; the alternative is
+  spending the whole fleet's context to deliver a message he was about to read
+  anyway.
+- **It catches sleep, not idleness.** A machine left awake loses its caches
+  just the same, with no gap to detect. That is what the dashboard's cold
+  reading is for.
+
+### Reading coldness
+
+`IsCold` is `LastActivityUtc` older than an hour -- longer than the longest
+cache TTL, so past it the context is certainly no longer cached. AgentGrid
+cannot observe a cache directly; the transcript's write time is the proxy, and
+a sound one, because a turn is the single event that both writes that file and
+refreshes the cache. The dashboard colours the `QUIET` cell and heads the
+domain with `cold (N): ...`, which is the question the window is opened to
+answer after a break: which agents cost a full re-send to touch.
+
+### Park Fleet
+
+Toolbar button, active tab, every running agent, confirmed first. It sends
+`ProjectConfig.ParkPromptTemplate` (per project, editable in Edit Project),
+which defaults to a `/compact` carrying instructions on what to preserve. It
+deliberately bypasses the message hold -- that hold stops the COORDINATOR
+typing over the human, and this is the human -- and clears any wake hold for
+the same reason.
+
+Two constraints on the template, both load-bearing and both enforced rather
+than documented-and-hoped:
+
+- **It must be ONE LINE.** A body with a line break can submit at the break and
+  send its tail as a separate prompt (GRID-3). `ProjectEditWindow` flattens
+  newlines on save rather than refusing to save over a stray one.
+- **A slash command only runs as one when the line STARTS with it.** "Write
+  your state, then /compact" is read as prose and compacts nothing, so the
+  guidance rides as arguments to `/compact` instead of as a sentence before it.
 
 ## The Rules
 

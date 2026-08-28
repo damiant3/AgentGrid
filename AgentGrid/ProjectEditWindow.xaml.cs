@@ -66,6 +66,9 @@ public partial class ProjectEditWindow : Window
             : project.ClaudeModel;
 
         TxtInitPrompt.Text = project.InitPromptTemplate;
+        TxtParkPrompt.Text = string.IsNullOrWhiteSpace(project.ParkPromptTemplate)
+            ? ProjectConfig.DefaultParkPrompt
+            : project.ParkPromptTemplate;
 
         _agentCount = Math.Max(1, project.AgentCount);
         foreach (var a in project.Agents)
@@ -435,6 +438,11 @@ public partial class ProjectEditWindow : Window
 
         _project.Name = TxtName.Text.Trim();
         _project.InitPromptTemplate = TxtInitPrompt.Text;
+        // Flattened rather than validated: a park prompt with a line break submits
+        // at the break and sends its tail as a second prompt, and silently fixing
+        // that is better than a dialog refusing to save over a stray newline.
+        _project.ParkPromptTemplate = TxtParkPrompt.Text
+            .Replace("\r\n", " ").Replace('\r', ' ').Replace('\n', ' ').Trim();
         _project.P4MainPath = TxtP4MainPath.Text.Trim();
         _project.SeedPaths = TxtSeedPaths.Text
             .Split([',', '\n', '\r'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)

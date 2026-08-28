@@ -2,35 +2,27 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Windows.Automation;
-using System.Windows.Automation.Text;
 
 namespace AgentGrid.Services;
 
-// How wide one character cell of terminal text is actually being rendered, in
-// physical pixels. The compose box sizes itself off this so its text matches the
-// terminal it sits under, including after a Ctrl+MouseWheel zoom.
+// Whether the human has text sitting unsent in an agent's Claude Code prompt.
+// A coordinator message typed into a terminal mid-sentence interleaves with what
+// is already in the buffer and neither half is recoverable, so this is the signal
+// that says hold it.
 //
-// Windows Terminal will not simply tell us its font size, and two obvious
-// routes are dead ends (measured 2026-08-17):
+// Windows Terminal will not tell us anything about its state directly, but the
+// text it is RENDERING is readable through UIA's TextPattern, and Claude Code's
+// input box is unmistakable in it (measured against the live fleet 2026-08-21):
 //
-//   - TermControl's UIA FontSizeAttribute reads NotSupported. FontNameAttribute
-//     works and returns "Cascadia Mono", so the element is there and answering;
-//     the size specifically is not exposed.
-//   - settings.json carries only the CONFIGURED size, and Ctrl+MouseWheel zoom
-//     is never written back to it, so it is the size at launch and nothing more.
+//     ─────────────────────────────────────────
+//     ❯ go ahead with the prose sweep
+//     ─────────────────────────────────────────
+//       ⏵⏵ bypass permissions on (shift+tab to cycle)
 //
-// What is readable is the bounding rectangle of a text range, and a range of
-// exactly one character is exactly one cell: 9 x 19 px as measured. Its size
-// moves with the zoom, so it is the signal.
-//
-// **The WIDTH is the measure to use, not the height.** Cell width is an advance
-// width, which scales linearly with em size, so dividing it by the font's
-// advance ratio recovers a font size that renders at the same glyph size. Cell
-// HEIGHT is a line box: Windows Terminal builds it from DirectWrite ascent,
-// descent and line gap, and that came out at 1.237x the em size where WPF's own
-// FontFamily.LineSpacing for the same font is 1.162. Sizing off the height
-// therefore overshoots by about a fifth and the box text ends up visibly bigger
-// than the terminal it is matching.
+// Empty, the same line is a bare "❯". Anything after the marker is the human
+// mid-sentence. An agent working a tool call renders no box at all, which reads
+// as not pinned -- and must, because a message held forever is worse than one
+// typed a beat early.
 //
 // UIA does NOT descend from the hosting window into the XAML island: asking the
 // CASCADIA_HOSTING_WINDOW_CLASS handle for a TextPattern in its subtree finds
@@ -46,32 +38,49 @@ static class TerminalMetrics
 
     delegate bool EnumChildProc(IntPtr hwnd, IntPtr lParam);
 
-    public static double? CellWidth(IntPtr terminalHwnd)
+    // Claude Code's prompt marker. The plain ">" is honoured too, because it is
+    // what the box degrades to in a terminal that cannot render the glyph.
+    static readonly char[] PromptMarkers = ['❯', '>'];
+
+    // Null when the terminal's text cannot be read at all. Callers deliver on
+    // null: an unreadable prompt is not evidence of a human typing into it.
+    public static bool? PendingInput(IntPtr terminalHwnd)
     {
         foreach (var hwnd in Candidates(terminalHwnd))
         {
-            var width = CellWidthOf(hwnd);
-            if (width != null) return width;
+            var lines = VisibleLines(hwnd);
+            if (lines == null) continue;
+            return PromptCarriesText(lines);
         }
         return null;
     }
 
-    static List<IntPtr> Candidates(IntPtr terminalHwnd)
+    // Scanned from the BOTTOM. Long input wraps across several lines and only the
+    // first of them carries the marker, so the last marker line in the buffer is
+    // the live prompt; anything above it is scrollback the human already sent.
+    //
+    // Bounded, and that bound is load-bearing: an agent working a tool call
+    // renders no input box, and an unbounded scan would walk up into scrollback
+    // and read a quoted "> " out of some tool's output as a pinned prompt. The
+    // box sits within the last few lines of the buffer (its lower rule and the
+    // shortcut hint follow it) or it is not on screen at all.
+    const int PromptSearchLines = 8;
+
+    static bool PromptCarriesText(List<string> lines)
     {
-        var all = new List<IntPtr> { terminalHwnd };
-        try
+        int examined = 0;
+        for (int i = lines.Count - 1; i >= 0 && examined < PromptSearchLines; i--)
         {
-            EnumChildWindows(terminalHwnd, (hwnd, _) =>
-            {
-                all.Add(hwnd);
-                return true;
-            }, IntPtr.Zero);
+            var line = lines[i].Trim();
+            if (line.Length == 0) continue;
+            examined++;
+            if (Array.IndexOf(PromptMarkers, line[0]) < 0) continue;
+            return line[1..].Trim().Length > 0;
         }
-        catch { }
-        return all;
+        return false;
     }
 
-    static double? CellWidthOf(IntPtr hwnd)
+    static List<string>? VisibleLines(IntPtr hwnd)
     {
         try
         {
@@ -87,23 +96,26 @@ static class TerminalMetrics
             var visible = text.GetVisibleRanges();
             if (visible.Length == 0) return null;
 
-            // Collapse to the start of the visible text and extend by exactly one
-            // character. Counting columns across a whole row instead does not work:
-            // Windows Terminal trims trailing blanks out of the text it reports, so
-            // the longest line undercounts the width unless something happens to
-            // reach the right edge.
-            var cell = visible[0].Clone();
-            cell.MoveEndpointByRange(TextPatternRangeEndpoint.End, cell, TextPatternRangeEndpoint.Start);
-            if (cell.MoveEndpointByUnit(TextPatternRangeEndpoint.End, TextUnit.Character, 1) != 1)
-                return null;
-
-            var rects = cell.GetBoundingRectangles();
-            if (rects.Length != 1) return null;
-
-            // A degenerate width means the terminal is mid-layout, and a wrong
-            // number here resizes the box under the human's hands.
-            return rects[0].Width > 1 ? rects[0].Width : null;
+            var lines = new List<string>();
+            foreach (var range in visible)
+                lines.AddRange(range.GetText(-1).Replace("\r\n", "\n").Split('\n'));
+            return lines;
         }
         catch { return null; }
+    }
+
+    static List<IntPtr> Candidates(IntPtr terminalHwnd)
+    {
+        var all = new List<IntPtr> { terminalHwnd };
+        try
+        {
+            EnumChildWindows(terminalHwnd, (hwnd, _) =>
+            {
+                all.Add(hwnd);
+                return true;
+            }, IntPtr.Zero);
+        }
+        catch { }
+        return all;
     }
 }

@@ -85,6 +85,14 @@
             <TextBox x:Name="TxtInitPrompt" AcceptsReturn="True" TextWrapping="Wrap"
                      Height="100" VerticalScrollBarVisibility="Auto" Margin="0,0,0,8"/>
 
+            <TextBlock Text="Park Prompt" FontWeight="Bold" Margin="0,4,0,4"/>
+            <!-- One line, and it must START with the slash command or Claude Code
+                 reads it as prose and compacts nothing. -->
+            <TextBlock Text="Sent to every running agent by Park Fleet. Keep it to ONE line: a line break can submit early and send the rest as a second prompt."
+                       Foreground="#888" FontSize="11" TextWrapping="Wrap" Margin="0,0,0,4"/>
+            <TextBox x:Name="TxtParkPrompt" AcceptsReturn="False" TextWrapping="Wrap"
+                     Height="56" VerticalScrollBarVisibility="Auto" Margin="0,0,0,8"/>
+
             <TextBlock Text="Per-Agent Init Prompt Overrides" FontWeight="Bold" Margin="0,8,0,4"/>
             <TextBlock Text="Leave blank to use the template above." Foreground="#888"
                        FontSize="11" Margin="0,0,0,4"/>
