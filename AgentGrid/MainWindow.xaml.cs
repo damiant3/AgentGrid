@@ -824,6 +824,7 @@ public partial class MainWindow : Window
 
         if (_dashWindow != null)
             UpdateDashboard();
+            SyncComposeFonts();
     }
 
     // Everything we can see about each agent without asking it, taken once a tick
@@ -1512,8 +1513,18 @@ public partial class MainWindow : Window
         };
 
         var slot = new AgentSlot(name, dir, color, hostBorder, frame, null, IntPtr.Zero,
-            statusDot, contextText, btnCancelBuild, AgentState.Idle, composeBox, heldText);
+            statusDot, contextText, btnCancelBuild, AgentState.Idle, composeBox, heldText, composeBar);
         tab.Slots.Add(slot);
+
+        // The terminal is a native child window, so WPF layout does NOT move it:
+        // it keeps whatever rect it was last given and paints over any WPF content
+        // that has since moved under it. Anything that resizes the host has to
+        // reposition it, and the compose bar growing with the terminal's font is
+        // one such thing -- the bar reached 33 px, the host shrank, the terminal
+        // did not, and it painted over the top 13 px of the box the human was
+        // typing into. Hooking the host rather than the window's own resize keeps
+        // that true for every future cause.
+        hostBorder.SizeChanged += (_, _) => RepositionSlot(capturedTab, capturedIdx);
 
         btnLaunch.Click += (_, _) => LaunchAgent(capturedTab, capturedIdx, resume: false);
         btnResume.Click += (_, _) => LaunchAgent(capturedTab, capturedIdx, resume: true);
@@ -1536,12 +1547,14 @@ public partial class MainWindow : Window
     (Border Bar, TextBox Box, TextBlock Held) MakeComposeBar(
         string name, Color accent, ProjectTabState tab, int idx)
     {
+        // No FontSize here or on the box: both inherit it from the bar Border, so
+        // SyncComposeFonts only has to set one property to move the whole line.
         var prompt = new TextBlock
         {
             Text = $"{name} >",
             Foreground = new SolidColorBrush(accent),
-            FontFamily = new FontFamily("Cascadia Mono, Consolas, Courier New"),
-            FontSize = 11, FontWeight = FontWeights.Bold,
+            FontFamily = ComposeFont,
+            FontWeight = FontWeights.Bold,
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(6, 0, 6, 0),
         };
@@ -1556,7 +1569,11 @@ public partial class MainWindow : Window
         };
         DockPanel.SetDock(held, Dock.Right);
 
+        // Tighter than MakeBtn's default, which is sized for the slot header. Left
+        // alone, the button and not the text is what sets the bar's height.
         var send = MakeBtn("Send", accent);
+        send.Padding = new Thickness(8, 0, 8, 0);
+        send.Margin = new Thickness(3, 1, 0, 1);
         DockPanel.SetDock(send, Dock.Right);
 
         var box = new TextBox
@@ -1566,10 +1583,15 @@ public partial class MainWindow : Window
             CaretBrush = new SolidColorBrush(Color.FromRgb(0xEE, 0xEE, 0xEE)),
             BorderBrush = new SolidColorBrush(Color.FromRgb(0x44, 0x44, 0x44)),
             BorderThickness = new Thickness(1),
-            Padding = new Thickness(4, 2, 4, 2),
-            FontSize = 12,
+            Padding = new Thickness(4, 0, 4, 1),
+            FontFamily = ComposeFont,
             AcceptsReturn = true, TextWrapping = TextWrapping.Wrap,
-            MaxLines = 6,
+            // Bounded, and low. The bar sits in an Auto grid row, so an unbounded
+            // box makes the compose area bid for whatever its wrapped text wants:
+            // at a zoomed-in font size that measured 77 px for one line of prose,
+            // taken out of the terminal, and clipped outright when the quadrant
+            // could not spare it. Past this it scrolls internally instead.
+            MinLines = 1, MaxLines = 2,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             VerticalAlignment = VerticalAlignment.Center,
             ToolTip = "Enter sends. Shift+Enter starts a new line. " +
@@ -1605,19 +1627,115 @@ public partial class MainWindow : Window
             Send();
         };
 
-        var bar = new DockPanel { Margin = new Thickness(0, 2, 0, 0), LastChildFill = true };
+        var bar = new DockPanel { LastChildFill = true };
         bar.Children.Add(prompt);
         bar.Children.Add(held);
         bar.Children.Add(send);
         bar.Children.Add(box);
 
-        return (new Border
+        var border = new Border
         {
             Background = new SolidColorBrush(Color.FromRgb(0x0C, 0x0C, 0x0C)),
-            Padding = new Thickness(2, 2, 4, 3),
+            Padding = new Thickness(2, 0, 3, 0),
             Child = bar,
-        }, box, held);
+        };
+        SetComposeFontSize(border, DefaultComposeFontSize);
+
+        return (border, box, held);
     }
+
+    static readonly FontFamily ComposeFont = new("Cascadia Mono, Consolas, Courier New");
+
+    // Only until the first measurement lands, which is within a tick of the
+    // terminal being embedded.
+    const double DefaultComposeFontSize = 12;
+
+    // A Border is not a Control and so has no FontSize of its own, but FontSize
+    // is an INHERITED dependency property: set on any element it flows down to
+    // every descendant that has not set its own. That is what lets one write here
+    // move the prompt and the box together.
+    static void SetComposeFontSize(Border bar, double size) =>
+        bar.SetValue(System.Windows.Documents.TextElement.FontSizeProperty, size);
+
+    static double ComposeFontSize(Border bar) =>
+        (double)bar.GetValue(System.Windows.Documents.TextElement.FontSizeProperty);
+
+    // Keep each compose box's text the size of the terminal text above it, so it
+    // reads as part of that pane rather than as a control bolted under it. The
+    // terminal's rendered row height is the only live measure of its zoom
+    // (TerminalMetrics explains why), and it is read off the UI thread because
+    // the first read into a terminal costs tens of milliseconds.
+    bool _measuringFonts;
+    int _fontTick;
+
+    void SyncComposeFonts()
+    {
+        if (_measuringFonts || ++_fontTick % 2 != 0) return;
+
+        var targets = new List<(Border Bar, IntPtr Hwnd)>();
+        foreach (var tab in _tabs.Values)
+            foreach (var slot in tab.Slots)
+                if (slot.Hwnd != IntPtr.Zero)
+                    targets.Add((slot.ComposeBar, slot.Hwnd));
+
+        if (targets.Count == 0) return;
+
+        // A UI-thread read, so it is taken here and not in the task.
+        var perDip = VisualTreeHelper.GetDpi(this).PixelsPerDip;
+        var advance = ComposeAdvanceRatio;
+        if (advance <= 0) return;
+
+        _measuringFonts = true;
+        System.Threading.Tasks.Task.Run(() =>
+        {
+            var widths = targets.Select(t => TerminalMetrics.CellWidth(t.Hwnd)).ToList();
+
+            Dispatcher.BeginInvoke(() =>
+            {
+                for (int i = 0; i < targets.Count; i++)
+                {
+                    if (widths[i] is not double cellPixels) continue;
+
+                    // Cell width is physical pixels of one advance; FontSize is
+                    // device-independent and an EM size, so both conversions are
+                    // needed or the box tracks the zoom at the wrong scale.
+                    var size = cellPixels / perDip / advance;
+                    if (size is < 6 or > 32) continue;
+                    if (Math.Abs(ComposeFontSize(targets[i].Bar) - size) < 0.4) continue;
+
+                    SetComposeFontSize(targets[i].Bar, size);
+                }
+                _measuringFonts = false;
+            });
+        });
+    }
+
+    // Advance width of the compose font as a fraction of its em size, taken from
+    // the font itself rather than written down: it is the other half of the cell
+    // width conversion, and a constant here would silently be wrong the moment
+    // the font stack resolves to Consolas instead of Cascadia Mono.
+    static double ComposeAdvanceRatio
+    {
+        get
+        {
+            if (_advanceRatio is double cached) return cached;
+
+            double ratio = 0;
+            try
+            {
+                if (new Typeface(ComposeFont, FontStyles.Normal, FontWeights.Normal, FontStretches.Normal)
+                        .TryGetGlyphTypeface(out var glyphs) &&
+                    glyphs.CharacterToGlyphMap.TryGetValue('M', out var index))
+                    ratio = glyphs.AdvanceWidths[index];
+            }
+            catch { }
+
+            _advanceRatio = ratio;
+            return ratio;
+        }
+    }
+
+    static double? _advanceRatio;
 
     // A coordinator message typed into a terminal the human is mid-sentence in
     // interleaves with what they are typing, and neither half is recoverable. So

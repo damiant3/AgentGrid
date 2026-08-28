@@ -11,7 +11,7 @@ namespace AgentGrid.Models;
 record AgentSlot(string Name, string WorkDir, Color Accent,
     Border Host, Border Frame, System.Diagnostics.Process? Proc, IntPtr Hwnd,
     Ellipse StatusDot, TextBlock ContextText, Button CancelBuildBtn, AgentState State,
-    TextBox Compose, TextBlock HeldText);
+    TextBox Compose, TextBlock HeldText, Border ComposeBar);
 
 class ProjectTabState
 {
