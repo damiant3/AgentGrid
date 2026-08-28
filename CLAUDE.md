@@ -50,7 +50,7 @@ handoff: shelve, record verification truth, write the handoff memory.
 
 - **Framework**: WPF (.NET 9, `net9.0-windows`)
 - **Language**: C#
-- **Window embedding**: Win32 interop (`SetParent`, `MoveWindow`, `SetWindowLong`)
+- **Window embedding**: Win32 interop (`SetParent`, `SetWindowPos`, `SetWindowLong`)
 - **Terminal host**: Windows Terminal (`wt.exe`)
 - **CLI**: Claude Code (`claude`) with `--dangerously-skip-permissions`
 - **Model**: configurable per-agent, per-project, and app-wide (see Model
@@ -264,6 +264,14 @@ every install carries a `channel` file. Both land in the title bar:
 identify at a glance is a bug.
 
 ### Running Two Instances
+
+**Two instances means two INSTALLS -- dev beside stable.** A second launch of
+the SAME install surfaces the running window and exits (`App.ClaimInstance`, a
+named mutex keyed on the install directory). It has to: every instance writes
+the shared config during its MainWindow ctor, and before the guard, "launch,
+see nothing, launch again" against a wedged instance piled up stable processes
+that crashed each other out of that write -- 95 startup crashes across five
+bursts on 2026-08-27..28, ending in a hard reboot.
 
 Instances share one config (`%APPDATA%/AgentGrid/`) -- tab state is last-writer-
 wins, which is harmless. What is NOT harmless is two instances granting build
