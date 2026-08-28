@@ -46,11 +46,20 @@ static class TerminalMetrics
     // null: an unreadable prompt is not evidence of a human typing into it.
     public static bool? PendingInput(IntPtr terminalHwnd)
     {
+        var text = PromptText(terminalHwnd);
+        return text == null ? null : text.Length > 0;
+    }
+
+    // What the live prompt is holding: null when unreadable, "" for a bare
+    // marker. The text is what lets a sender tell ITS stranded line from the
+    // human's typing, which the bool above cannot.
+    public static string? PromptText(IntPtr terminalHwnd)
+    {
         foreach (var hwnd in Candidates(terminalHwnd))
         {
             var lines = VisibleLines(hwnd);
             if (lines == null) continue;
-            return PromptCarriesText(lines);
+            return PromptLineText(lines);
         }
         return null;
     }
@@ -66,7 +75,7 @@ static class TerminalMetrics
     // shortcut hint follow it) or it is not on screen at all.
     const int PromptSearchLines = 8;
 
-    static bool PromptCarriesText(List<string> lines)
+    static string PromptLineText(List<string> lines)
     {
         int examined = 0;
         for (int i = lines.Count - 1; i >= 0 && examined < PromptSearchLines; i--)
@@ -75,9 +84,9 @@ static class TerminalMetrics
             if (line.Length == 0) continue;
             examined++;
             if (Array.IndexOf(PromptMarkers, line[0]) < 0) continue;
-            return line[1..].Trim().Length > 0;
+            return line[1..].Trim();
         }
-        return false;
+        return "";
     }
 
     static List<string>? VisibleLines(IntPtr hwnd)

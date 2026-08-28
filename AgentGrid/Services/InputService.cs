@@ -54,6 +54,17 @@ static class InputService
     // globally: a send costs a few hundred ms and nothing needs two.
     static readonly SemaphoreSlim SendGate = new(1, 1);
 
+    // MainWindow's focus polling reads this and defers a focus change while a
+    // send is in flight: a window that gains or loses focus mid-delivery is the
+    // reported trigger for a typed line stranding unsubmitted in the input
+    // buffer (docs/Bugs-2026-08-28-DeliveryStranding.md).
+    public static bool SendInFlight => SendGate.CurrentCount == 0;
+
+    // Wired by MainWindow to the activity log (marshalled to the dispatcher
+    // there -- SendText runs on a worker thread). Only strand events are
+    // reported, so a line here means a delivery needed pumping.
+    public static Action<string>? Log;
+
     public static async Task SendText(IntPtr terminalHwnd, IntPtr parentHwnd, string text)
     {
         await SendGate.WaitAsync();
@@ -90,12 +101,51 @@ static class InputService
                 // Enter waits: a burst arriving while the receiver is still
                 // submitting the previous line is read as part of it.
                 Thread.Sleep(SettleAfterEnterMs);
+
+                VerifySubmitted(terminalHwnd, target, body);
             });
         }
         finally
         {
             SendGate.Release();
         }
+    }
+
+    // A typed line can survive its Enter and sit in the input buffer
+    // unsubmitted -- observed 2026-08-28 across nine fleet messages whose
+    // outbox/sent receipts all said delivered, while the recipients' buffers
+    // held the text and their sessions never saw it. The prompt read-back is
+    // the only submission proof there is, and re-pressing Enter is the same
+    // pump the human was doing by hand. Re-press ONLY when the buffer holds a
+    // prefix of what we just sent: anything else there is the human's typing,
+    // and submitting that for them is the interleave failure the message hold
+    // exists to prevent. An unreadable prompt ends the check -- same rule as
+    // the pin, unreadable must not mean retry forever.
+    const int SubmitRetries = 3;
+
+    static void VerifySubmitted(IntPtr terminalHwnd, IntPtr target, string body)
+    {
+        var head = body.TrimStart();
+
+        for (int attempt = 1; attempt <= SubmitRetries; attempt++)
+        {
+            var prompt = TerminalMetrics.PromptText(terminalHwnd);
+            if (string.IsNullOrEmpty(prompt)) return;
+
+            if (!head.StartsWith(prompt, StringComparison.Ordinal))
+            {
+                Log?.Invoke("prompt holds text that is not this delivery's; leaving it alone");
+                return;
+            }
+
+            Log?.Invoke($"typed line did not submit; re-pressing Enter ({attempt}/{SubmitRetries})");
+            PostMessage(target, WM_CHAR, (IntPtr)'\r', IntPtr.Zero);
+            Thread.Sleep(SettleAfterEnterMs);
+        }
+
+        if (TerminalMetrics.PromptText(terminalHwnd) is string still &&
+            still.Length > 0 && head.StartsWith(still, StringComparison.Ordinal))
+            Log?.Invoke($"typed line STILL unsubmitted after {SubmitRetries} extra Enters -- needs a hand");
     }
 
     // Windows Terminal nests its input surface several windows deep; the

@@ -139,6 +139,8 @@ public partial class MainWindow : Window
 
         InitializeComponent();
 
+        InputService.Log = line => Dispatcher.BeginInvoke(() => AppendLog("delivery", line));
+
         _preExistingHwnds = SnapshotVisibleWindows();
 
         BtnLaunchAll.Click += (_, _) => LaunchAll(resume: false);
@@ -752,6 +754,13 @@ public partial class MainWindow : Window
     void FocusSlot(ProjectTabState tab, int idx)
     {
         if (tab.FocusedSlot == idx) return;
+
+        // Before any state moves, so the 100 ms poll simply retries: a focus
+        // change while a delivery is mid-flight is the reported trigger for the
+        // typed line stranding unsubmitted (GRID-5), and a send is over in well
+        // under a second.
+        if (InputService.SendInFlight) return;
+
         int prev = tab.FocusedSlot;
         tab.FocusedSlot = idx;
 
