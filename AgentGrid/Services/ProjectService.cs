@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using AgentGrid.Models;
 
@@ -69,11 +70,31 @@ public class ProjectService
     // Two instances share these files and every tab switch rewrites the app
     // config. A torn write would leave the other instance loading a truncated file
     // and silently falling back to a blank config, so replace, never overwrite.
+    //
+    // The temp name carries the pid, and a loss is swallowed after retries: every
+    // instance used to write the same app-config.json.tmp, so two starting in the
+    // same second crashed each other out of the MainWindow ctor with an unhandled
+    // IOException -- 95 launch attempts died that way across 2026-08-27..28, and
+    // the machine had to be hard-rebooted out of the pile-up. Last-writer-wins is
+    // this config's contract already; a dropped save is a stale tab selection,
+    // where a thrown one was the whole coordinator down.
     static void WriteAtomic(string path, string contents)
     {
-        var temp = path + ".tmp";
-        File.WriteAllText(temp, contents);
-        File.Move(temp, path, overwrite: true);
+        var temp = $"{path}.{Environment.ProcessId}.tmp";
+        for (int attempt = 0; attempt < 4; attempt++)
+        {
+            try
+            {
+                File.WriteAllText(temp, contents);
+                File.Move(temp, path, overwrite: true);
+                return;
+            }
+            catch (IOException)
+            {
+                Thread.Sleep(25);
+            }
+        }
+        try { File.Delete(temp); } catch { }
     }
 
     public List<ProjectConfig> ListProjects()
