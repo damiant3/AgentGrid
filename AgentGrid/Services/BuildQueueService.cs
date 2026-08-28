@@ -870,12 +870,18 @@ class BuildQueueService
                 };
                 File.WriteAllText(Path.Combine(dir, "build-grant"),
                     JsonSerializer.Serialize(grant, JsonOpts));
-                // Via FindProtocolFile, not the canonical name: a near-miss request
-                // file left on disk gets re-admitted the instant the token is
-                // released, and the agent re-requests forever.
-                TryDelete(FindProtocolFile(dir, "build-request"));
             }
             catch { }
+
+            // OUTSIDE the grant write's try, because the request must go even when
+            // that write fails: a surviving request with no grant file beside it is
+            // re-admitted by the next coordinator to acquire the lock, which then
+            // issues a second GO for a token already granted -- measured 2026-08-28,
+            // two GOs for the same CL nineteen seconds apart. Via FindProtocolFile,
+            // not the canonical name: a near-miss request file left on disk gets
+            // re-admitted the instant the token is released, and the agent
+            // re-requests forever.
+            TryDelete(FindProtocolFile(dir, "build-request"));
 
             PostToAgent?.Invoke(req.Agent, message);
         }
