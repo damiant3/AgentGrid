@@ -22,7 +22,6 @@ public partial class MainWindow : Window
     [DllImport("user32.dll")] static extern IntPtr SetParent(IntPtr child, IntPtr parent);
     [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr hWnd, int idx, int val);
     [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr hWnd, int idx);
-    [DllImport("user32.dll")] static extern bool MoveWindow(IntPtr h, int x, int y, int w, int ht, bool repaint);
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hWnd, int cmd);
     [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
@@ -35,6 +34,8 @@ public partial class MainWindow : Window
     [DllImport("user32.dll")] static extern IntPtr SetFocus(IntPtr hWnd);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool IsHungAppWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int w, int h, uint flags);
 
     delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
 
@@ -52,6 +53,9 @@ public partial class MainWindow : Window
     const int SW_HIDE = 0;
     const int SW_SHOW = 5;
     const uint WM_CLOSE = 0x0010;
+    const uint SWP_NOZORDER = 0x0004;
+    const uint SWP_NOACTIVATE = 0x0010;
+    const uint SWP_ASYNCWINDOWPOS = 0x4000;
 
     readonly Dictionary<string, ProjectTabState> _tabs = [];
     string? _activeTabId;
@@ -760,7 +764,7 @@ public partial class MainWindow : Window
         tab.Slots[idx].Frame.BorderBrush = HighlightBrush;
         tab.Slots[idx].Frame.BorderThickness = HighlightThickness;
 
-        if (tab.Slots[idx].Hwnd != IntPtr.Zero)
+        if (tab.Slots[idx].Hwnd != IntPtr.Zero && !_hungTerminals.Contains(tab.Slots[idx].Name))
             InputService.FocusTerminal(tab.Slots[idx].Hwnd, new WindowInteropHelper(this).Handle);
     }
 
@@ -859,6 +863,15 @@ public partial class MainWindow : Window
     // lookup in BuildQueueService assumes it).
     readonly Dictionary<string, AgentObservation> _observations = [];
 
+    // Terminals whose UI thread has stopped pumping messages. Every synchronous
+    // window call into one of these -- SetFocus under AttachThreadInput, a UIA
+    // read, SetParent, SetWindowLong -- blocks OUR dispatcher for as long as the
+    // terminal stays wedged, and a cross-process WS_CHILD already ties the two
+    // input queues together. So the hung set is checked before every such call,
+    // and the deferral is logged so a frozen pane is a named condition in the Log
+    // rather than a mystery gray rectangle.
+    readonly HashSet<string> _hungTerminals = [];
+
     void RefreshObservations()
     {
         _observations.Clear();
@@ -868,6 +881,19 @@ public partial class MainWindow : Window
                 var slot = tab.Slots[i];
                 var (pct, last, atRest) = ContextService.Observe(slot.WorkDir, ResolveModel(tab, i));
                 _observations[slot.Name] = new AgentObservation(slot.Hwnd != IntPtr.Zero, pct, last, atRest);
+
+                if (slot.Hwnd == IntPtr.Zero)
+                {
+                    _hungTerminals.Remove(slot.Name);
+                }
+                else
+                {
+                    bool hung = IsHungAppWindow(slot.Hwnd);
+                    if (hung ? _hungTerminals.Add(slot.Name) : _hungTerminals.Remove(slot.Name))
+                        AppendLog($"{tab.Project.Name}/{slot.Name}", hung
+                            ? "terminal window is NOT RESPONDING -- focus, prompt reads and un-embed deferred until it recovers"
+                            : "terminal window responding again");
+                }
             }
     }
 
@@ -1695,12 +1721,18 @@ public partial class MainWindow : Window
         // would be charging a relaunched agent for a break it never took.
         _wakeHeld.RemoveWhere(n => !targets.Any(t => t.Name == n));
 
-        if (targets.Count == 0) return;
+        // Hung is excluded AFTER the liveness cleanup above: a wedged terminal is
+        // not a dead one, and treating it as gone would release its wake hold. A
+        // UIA read executes on the terminal's UI thread, so probing a hung one
+        // just parks the reader thread until the terminal recovers -- and every
+        // other agent's prompt goes unread behind it. Its last reading stands.
+        var readable = targets.Where(t => !_hungTerminals.Contains(t.Name)).ToList();
+        if (readable.Count == 0) return;
 
         _readingPrompts = true;
         System.Threading.Tasks.Task.Run(() =>
         {
-            var reads = targets.Select(t => (t.Name, Pending: TerminalMetrics.PendingInput(t.Hwnd))).ToList();
+            var reads = readable.Select(t => (t.Name, Pending: TerminalMetrics.PendingInput(t.Hwnd))).ToList();
 
             Dispatcher.BeginInvoke(() =>
             {
@@ -1922,11 +1954,16 @@ public partial class MainWindow : Window
         var dpiX = source.CompositionTarget.TransformToDevice.M11;
         var dpiY = source.CompositionTarget.TransformToDevice.M22;
 
+        // SWP_ASYNCWINDOWPOS, because MoveWindow is synchronous with the TARGET's
+        // thread: it delivers WM_WINDOWPOSCHANGING to the terminal and waits, so a
+        // wedged terminal froze the whole grid from inside a splitter drag. Posted
+        // asynchronously, a hung pane simply keeps its stale rect until it
+        // recovers, and the recovery applies the newest position.
         var p = host.TransformToAncestor(this).Transform(new Point(0, 0));
-        MoveWindow(slot.Hwnd,
+        SetWindowPos(slot.Hwnd, IntPtr.Zero,
             (int)(p.X * dpiX), (int)(p.Y * dpiY),
             (int)(host.ActualWidth * dpiX), (int)(host.ActualHeight * dpiY),
-            true);
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
     }
 
     void RelayoutAll()
@@ -1965,10 +2002,19 @@ public partial class MainWindow : Window
 
         if (slot.Hwnd != IntPtr.Zero)
         {
-            int style = GetWindowLong(slot.Hwnd, GWL_STYLE);
-            style &= ~WS_CHILD;
-            SetWindowLong(slot.Hwnd, GWL_STYLE, style);
-            SetParent(slot.Hwnd, IntPtr.Zero);
+            // SetWindowLong and SetParent both deliver synchronous messages to the
+            // terminal's thread, so un-embedding a HUNG terminal blocks the
+            // dispatcher until it recovers -- and OnClosed kills every slot, so one
+            // wedged pane turned "close the app" into an Application Hang. A hung
+            // window stays embedded and just gets the queued WM_CLOSE; it processes
+            // the close if it ever recovers, and dies with us if it does not.
+            if (!IsHungAppWindow(slot.Hwnd))
+            {
+                int style = GetWindowLong(slot.Hwnd, GWL_STYLE);
+                style &= ~WS_CHILD;
+                SetWindowLong(slot.Hwnd, GWL_STYLE, style);
+                SetParent(slot.Hwnd, IntPtr.Zero);
+            }
             tab.OwnedHwnds.Remove(slot.Hwnd);
 
             PostMessage(slot.Hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
