@@ -231,7 +231,7 @@ class BuildQueueService
                 project.Name, agent.Name,
                 status?.State ?? AgentState.Idle, status?.Task, claim, status?.Timestamp,
                 seen?.TerminalRunning ?? false, seen?.ContextPercent, seen?.LastActivityUtc,
-                GetBuildState(agent.Name), []));
+                seen?.AtRest, GetBuildState(agent.Name), []));
         }
 
         var conflicts = FindConflicts(claims);

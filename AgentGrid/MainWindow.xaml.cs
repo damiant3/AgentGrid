@@ -672,6 +672,15 @@ public partial class MainWindow : Window
     // durable half of the notification, and the log records the drop.
     void PostToAgentTerminal(string agentName, string message)
     {
+        if (HoldFor(agentName))
+        {
+            var pending = _heldForAgent.TryGetValue(agentName, out var list) ? list : _heldForAgent[agentName] = [];
+            pending.Add(message);
+            ShowHeldCount(agentName, pending.Count);
+            AppendLog(agentName, $"(HELD -- you are composing) {message}");
+            return;
+        }
+
         foreach (var tab in _tabs.Values)
         {
             var idx = tab.Slots.FindIndex(s => s.Name == agentName);
@@ -830,8 +839,8 @@ public partial class MainWindow : Window
             for (int i = 0; i < tab.Slots.Count; i++)
             {
                 var slot = tab.Slots[i];
-                var (pct, last) = ContextService.Observe(slot.WorkDir, ResolveModel(tab, i));
-                _observations[slot.Name] = new AgentObservation(slot.Hwnd != IntPtr.Zero, pct, last);
+                var (pct, last, atRest) = ContextService.Observe(slot.WorkDir, ResolveModel(tab, i));
+                _observations[slot.Name] = new AgentObservation(slot.Hwnd != IntPtr.Zero, pct, last, atRest);
             }
     }
 
@@ -1058,13 +1067,14 @@ public partial class MainWindow : Window
                 : $"build token: {holder} {fleet.TokenHeldMinutes ?? 0:0.0}m" +
                   (waiting.Count > 0 ? $"   queued: {string.Join(" > ", waiting)}" : "") + "\n\n");
 
-            sb.Append(Row("AGENT", "PROJECT", "SAYS", "TASK", "CLAIM", "CTX", "QUIET", "TERM"));
+            sb.Append(Row("AGENT", "PROJECT", "SAYS", "SEEN", "TASK", "CLAIM", "CTX", "QUIET", "TERM"));
             foreach (var a in fleet.Agents)
                 sb.Append(Row(
                     a.Agent,
                     a.Project,
                     a.BuildState is AgentState.Building or AgentState.WaitingForBuild
                         ? a.BuildState.ToString() : a.State.ToString(),
+                    Seen(a),
                     a.Task ?? "--",
                     a.Claim.Count > 0 ? string.Join(" ", a.Claim) : "--",
                     a.ContextPercent is int p ? $"{p}%" : "--",
@@ -1080,10 +1090,16 @@ public partial class MainWindow : Window
         _dashText.Text = sb.Length == 0 ? "No fleet yet." : sb.ToString();
     }
 
-    // Time since Claude Code last wrote the agent's transcript. This is the half
-    // of "idle" the agent cannot misreport: a wedged session goes on saying
-    // Working, and a manager assigning off the self-report alone hands items to
-    // agents that are not there.
+    // The observed half of "idle", which the agent cannot misreport: true when its
+    // last turn ended, so it is sitting at the prompt. Kept separate from TERM
+    // rather than folded into it, because the two are answers to different
+    // questions and neither may hide the other. TERM is only what THIS instance
+    // can see -- an observer owns no terminals and reads them all down -- whereas
+    // this comes off the transcript and is the same from any instance.
+    static string Seen(FleetAgent a) =>
+        a.AtRest switch { true => "at rest", false => "working", _ => "--" };
+
+    // Time since Claude Code last wrote the agent's transcript.
     static string Quiet(DateTime? lastActivityUtc)
     {
         if (lastActivityUtc is not DateTime last) return "--";
@@ -1092,10 +1108,10 @@ public partial class MainWindow : Window
         return $"{quiet.Minutes}:{quiet.Seconds:00}";
     }
 
-    static string Row(string agent, string project, string says, string task,
-        string claim, string ctx, string quiet, string term) =>
-        Fit(agent, 8) + Fit(project, 11) + Fit(says, 15) + Fit(task, 44) +
-        Fit(claim, 26) + Fit(ctx, 6) + Fit(quiet, 8) + term + "\n";
+    static string Row(string agent, string project, string says, string seen,
+        string task, string claim, string ctx, string quiet, string term) =>
+        Fit(agent, 8) + Fit(project, 11) + Fit(says, 15) + Fit(seen, 9) +
+        Fit(task, 40) + Fit(claim, 26) + Fit(ctx, 6) + Fit(quiet, 8) + term + "\n";
 
     static string Fit(string s, int width) =>
         (s.Length > width - 1 ? s[..(width - 2)] + "~" : s).PadRight(width);
@@ -1470,13 +1486,18 @@ public partial class MainWindow : Window
             Background = new SolidColorBrush(Color.FromRgb(0x0C, 0x0C, 0x0C)),
         };
 
+        var (composeBar, composeBox, heldText) = MakeComposeBar(name, color, capturedTab, capturedIdx);
+
         var innerGrid = new Grid();
         innerGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         innerGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        innerGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         Grid.SetRow(header, 0);
         Grid.SetRow(hostBorder, 1);
+        Grid.SetRow(composeBar, 2);
         innerGrid.Children.Add(header);
         innerGrid.Children.Add(hostBorder);
+        innerGrid.Children.Add(composeBar);
 
         var accentBrush = new SolidColorBrush(color);
         accentBrush.Freeze();
@@ -1491,7 +1512,7 @@ public partial class MainWindow : Window
         };
 
         var slot = new AgentSlot(name, dir, color, hostBorder, frame, null, IntPtr.Zero,
-            statusDot, contextText, btnCancelBuild, AgentState.Idle);
+            statusDot, contextText, btnCancelBuild, AgentState.Idle, composeBox, heldText);
         tab.Slots.Add(slot);
 
         btnLaunch.Click += (_, _) => LaunchAgent(capturedTab, capturedIdx, resume: false);
@@ -1506,6 +1527,137 @@ public partial class MainWindow : Window
         Width = 1, Background = new SolidColorBrush(Color.FromRgb(0x55, 0x55, 0x55)),
         Margin = new Thickness(4, 4, 4, 4),
     };
+
+    // Compose here rather than typing into the terminal. Everything AgentGrid
+    // sends goes through InputService's single global send gate, so a prompt
+    // written here cannot interleave with a coordinator message; two characters
+    // streams landing in one Windows Terminal input line is exactly what typing
+    // directly into the terminal risks, and it is not detectable afterwards.
+    (Border Bar, TextBox Box, TextBlock Held) MakeComposeBar(
+        string name, Color accent, ProjectTabState tab, int idx)
+    {
+        var prompt = new TextBlock
+        {
+            Text = $"{name} >",
+            Foreground = new SolidColorBrush(accent),
+            FontFamily = new FontFamily("Cascadia Mono, Consolas, Courier New"),
+            FontSize = 11, FontWeight = FontWeights.Bold,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(6, 0, 6, 0),
+        };
+        DockPanel.SetDock(prompt, Dock.Left);
+
+        var held = new TextBlock
+        {
+            Foreground = new SolidColorBrush(Color.FromRgb(0xCC, 0x88, 0x33)),
+            FontSize = 11, VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(6, 0, 0, 0),
+            Visibility = Visibility.Collapsed,
+        };
+        DockPanel.SetDock(held, Dock.Right);
+
+        var send = MakeBtn("Send", accent);
+        DockPanel.SetDock(send, Dock.Right);
+
+        var box = new TextBox
+        {
+            Background = new SolidColorBrush(Color.FromRgb(0x18, 0x18, 0x18)),
+            Foreground = new SolidColorBrush(Color.FromRgb(0xEE, 0xEE, 0xEE)),
+            CaretBrush = new SolidColorBrush(Color.FromRgb(0xEE, 0xEE, 0xEE)),
+            BorderBrush = new SolidColorBrush(Color.FromRgb(0x44, 0x44, 0x44)),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(4, 2, 4, 2),
+            FontSize = 12,
+            AcceptsReturn = true, TextWrapping = TextWrapping.Wrap,
+            MaxLines = 6,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            VerticalAlignment = VerticalAlignment.Center,
+            ToolTip = "Enter sends. Shift+Enter starts a new line. " +
+                      "Coordinator messages to this agent are held while there is text here.",
+        };
+
+        void Send()
+        {
+            var text = box.Text.Trim();
+            if (text.Length == 0) return;
+            if (tab.Slots[idx].Hwnd == IntPtr.Zero)
+            {
+                AppendLog($"{tab.Project.Name}/{name}", "(NOT SENT -- terminal not running)");
+                return;
+            }
+            SendTextToAgent(tab, idx, text);
+            box.Clear();
+        }
+
+        // Clearing the box is as much a release as sending is: the human has
+        // stopped composing either way, and a held message must not wait for a
+        // send that is never coming.
+        box.TextChanged += (_, _) =>
+        {
+            if (box.Text.Trim().Length == 0) FlushHeld(name);
+        };
+
+        send.Click += (_, _) => Send();
+        box.PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key != Key.Enter || (Keyboard.Modifiers & ModifierKeys.Shift) != 0) return;
+            e.Handled = true;
+            Send();
+        };
+
+        var bar = new DockPanel { Margin = new Thickness(0, 2, 0, 0), LastChildFill = true };
+        bar.Children.Add(prompt);
+        bar.Children.Add(held);
+        bar.Children.Add(send);
+        bar.Children.Add(box);
+
+        return (new Border
+        {
+            Background = new SolidColorBrush(Color.FromRgb(0x0C, 0x0C, 0x0C)),
+            Padding = new Thickness(2, 2, 4, 3),
+            Child = bar,
+        }, box, held);
+    }
+
+    // A coordinator message typed into a terminal the human is mid-sentence in
+    // interleaves with what they are typing, and neither half is recoverable. So
+    // hold it while their compose box has text and deliver when they send or
+    // clear. Safe to defer because the typed copy is only the convenient half:
+    // the build-grant and inbox files land on disk regardless of this.
+    readonly Dictionary<string, List<string>> _heldForAgent = [];
+
+    bool HoldFor(string agentName)
+    {
+        foreach (var tab in _tabs.Values)
+        {
+            var idx = tab.Slots.FindIndex(s => s.Name == agentName);
+            if (idx >= 0) return tab.Slots[idx].Compose.Text.Trim().Length > 0;
+        }
+        return false;
+    }
+
+    void FlushHeld(string agentName)
+    {
+        if (!_heldForAgent.TryGetValue(agentName, out var pending) || pending.Count == 0) return;
+        _heldForAgent.Remove(agentName);
+        ShowHeldCount(agentName, 0);
+
+        foreach (var message in pending)
+            PostToAgentTerminal(agentName, message);
+    }
+
+    void ShowHeldCount(string agentName, int count)
+    {
+        foreach (var tab in _tabs.Values)
+        {
+            var idx = tab.Slots.FindIndex(s => s.Name == agentName);
+            if (idx < 0) continue;
+            var label = tab.Slots[idx].HeldText;
+            label.Text = count == 1 ? "1 held" : $"{count} held";
+            label.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            return;
+        }
+    }
 
     void SendTextToAgent(ProjectTabState tab, int idx, string text)
     {

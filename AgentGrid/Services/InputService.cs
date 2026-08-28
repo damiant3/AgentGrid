@@ -59,13 +59,21 @@ static class InputService
         await SendGate.WaitAsync();
         try
         {
+            // A carriage return posted as WM_CHAR IS Enter to Windows Terminal, so
+            // a multi-line body submits at its first line break and sends the rest
+            // as separate prompts. A WPF TextBox hands back "\r\n" for every
+            // newline, which makes that the normal case for anything a human
+            // composes here. LF alone is not a submit: arriving inside the burst it
+            // lands in the buffer as a line break, which is what was wanted.
+            var body = text.Replace("\r\n", "\n").Replace('\r', '\n');
+
             await Task.Run(() =>
             {
                 var target = FindInputTarget(terminalHwnd);
 
-                for (int i = 0; i < text.Length; i++)
+                for (int i = 0; i < body.Length; i++)
                 {
-                    PostMessage(target, WM_CHAR, (IntPtr)text[i], IntPtr.Zero);
+                    PostMessage(target, WM_CHAR, (IntPtr)body[i], IntPtr.Zero);
                     if ((i + 1) % ChunkChars == 0)
                         Thread.Sleep(1);
                 }

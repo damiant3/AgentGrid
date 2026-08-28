@@ -29,26 +29,27 @@ static class ContextService
     // Re-read only when the transcript has actually been written to. Without
     // this, five agents x 3 MB transcripts on a 1 s timer is 15 MB/s of pointless
     // IO on the UI thread.
-    record Cached(string Path, DateTime Written, long Tokens);
+    record Cached(string Path, DateTime Written, long? Tokens, bool? AtRest);
     static readonly Dictionary<string, Cached> Cache = [];
 
     static readonly string ProjectsRoot = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude", "projects");
 
-    // Percent of the model's context window in use, and when Claude Code last
-    // wrote to the transcript. Both come off the same directory listing, so ask
-    // once per agent per tick and use the answer for the header AND the fleet
-    // rollup; two callers each doing their own listing meant two a second per
-    // agent for one stat. Either half is null when there is no readable
-    // transcript (never launched, or a layout we no longer recognize).
-    public static (int? Percent, DateTime? LastActivityUtc) Observe(string workDir, string model)
+    // Percent of the model's context window in use, when Claude Code last wrote
+    // to the transcript, and whether the agent's turn has ended. All three come
+    // off the same directory listing and the same parsed record, so ask once per
+    // agent per tick and use the answer for the header AND the fleet rollup; two
+    // callers each doing their own listing meant two a second per agent for one
+    // stat. Every part is null when there is no readable transcript (never
+    // launched, or a layout we no longer recognize).
+    public static (int? Percent, DateTime? LastActivityUtc, bool? AtRest) Observe(string workDir, string model)
     {
         var newest = NewestTranscript(workDir);
-        if (newest == null) return (null, null);
+        if (newest == null) return (null, null, null);
 
-        var tokens = TokensUsed(workDir, newest);
-        var percent = tokens is long t ? (int)(100 * t / WindowFor(model)) : (int?)null;
-        return (percent, newest.LastWriteTimeUtc);
+        var turn = LastTurn(workDir, newest);
+        var percent = turn.Tokens is long t ? (int)(100 * t / WindowFor(model)) : (int?)null;
+        return (percent, newest.LastWriteTimeUtc, turn.AtRest);
     }
 
     // Every current Claude model has a 1M context window except Haiku, which has
@@ -71,17 +72,16 @@ static class ContextService
         catch { return null; }
     }
 
-    static long? TokensUsed(string workDir, FileInfo newest)
+    static Cached LastTurn(string workDir, FileInfo newest)
     {
         if (Cache.TryGetValue(workDir, out var hit) &&
             hit.Path == newest.FullName && hit.Written == newest.LastWriteTimeUtc)
-            return hit.Tokens;
+            return hit;
 
-        var tokens = ReadLastUsage(newest.FullName);
-        if (tokens is not long t) return null;
-
-        Cache[workDir] = new Cached(newest.FullName, newest.LastWriteTimeUtc, t);
-        return t;
+        var (tokens, atRest) = ReadLastTurn(newest.FullName);
+        var fresh = new Cached(newest.FullName, newest.LastWriteTimeUtc, tokens, atRest);
+        if (tokens != null) Cache[workDir] = fresh;
+        return fresh;
     }
 
     // D:\Projects\NewRepository-blu -> D--Projects-NewRepository-blu
@@ -93,7 +93,7 @@ static class ContextService
         return Path.Combine(ProjectsRoot, name);
     }
 
-    static long? ReadLastUsage(string path)
+    static (long? Tokens, bool? AtRest) ReadLastTurn(string path)
     {
         try
         {
@@ -102,7 +102,7 @@ static class ContextService
             // every agent whose number we actually want.
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
             int span = (int)Math.Min(TailBytes, fs.Length);
-            if (span == 0) return null;
+            if (span == 0) return (null, null);
 
             fs.Seek(-span, SeekOrigin.End);
             var buf = new byte[span];
@@ -116,33 +116,53 @@ static class ContextService
 
             for (int i = lines.Length - 1; i >= first; i--)
             {
-                var tokens = UsageIn(lines[i]);
-                if (tokens is long t) return t;
+                var turn = TurnIn(lines[i]);
+                if (turn.Tokens != null) return turn;
             }
         }
         catch { }
 
-        return null;
+        return (null, null);
     }
 
     // The three input fields together are what the request actually carried.
     // output_tokens is excluded: it is not context until the next turn folds it
     // in, and that turn reports it in cache_read.
-    static long? UsageIn(string line)
+    //
+    // stop_reason on the same record says whether that turn ENDED. "tool_use"
+    // means Claude Code is still working the turn; anything else means it has
+    // finished and is sitting at the prompt waiting for a human. That is the
+    // whole at-rest signal, and unlike an inactivity timer it needs no threshold
+    // -- an agent ten minutes into one gate run still reads as working.
+    //
+    // A sidechain record belongs to a subagent, not to the agent we are asking
+    // about: counting one would report the subagent's context and, worse, call
+    // the parent at rest the moment the subagent finished a turn.
+    static (long? Tokens, bool? AtRest) TurnIn(string line)
     {
-        if (line.Length == 0 || !line.Contains("\"usage\"")) return null;
+        if (line.Length == 0 || !line.Contains("\"usage\"")) return (null, null);
 
         try
         {
             using var doc = JsonDocument.Parse(line);
-            if (!doc.RootElement.TryGetProperty("message", out var message)) return null;
-            if (!message.TryGetProperty("usage", out var usage)) return null;
+            var root = doc.RootElement;
+            if (root.TryGetProperty("isSidechain", out var side) &&
+                side.ValueKind == JsonValueKind.True) return (null, null);
+            if (!root.TryGetProperty("message", out var message)) return (null, null);
+            if (!message.TryGetProperty("usage", out var usage)) return (null, null);
 
-            return Field(usage, "input_tokens")
-                 + Field(usage, "cache_creation_input_tokens")
-                 + Field(usage, "cache_read_input_tokens");
+            var tokens = Field(usage, "input_tokens")
+                       + Field(usage, "cache_creation_input_tokens")
+                       + Field(usage, "cache_read_input_tokens");
+
+            bool? atRest = message.TryGetProperty("stop_reason", out var stop) &&
+                           stop.ValueKind == JsonValueKind.String
+                ? stop.GetString() != "tool_use"
+                : null;
+
+            return (tokens, atRest);
         }
-        catch { return null; }
+        catch { return (null, null); }
     }
 
     static long Field(JsonElement usage, string name) =>
