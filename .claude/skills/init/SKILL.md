@@ -41,11 +41,11 @@ Read ALL of the following with the Read tool. Do them in parallel:
 
 Read directly, in parallel with Step 2:
 
-- `D:\Projects\NewRepository\CLAUDE.md` -- the Codex project's rules,
+- `D:\Projects\Cobblestone\CLAUDE.md` -- the Codex project's rules,
   which set the bar for rigor
-- `D:\Projects\NewRepository\README.md` -- orientation to what the
+- `D:\Projects\Cobblestone\README.md` -- orientation to what the
   agents are building
-- `D:\Projects\NewRepository\docs\Agents\PerforceProcess.md` -- the
+- `D:\Projects\Cobblestone\docs\Agents\PerforceProcess.md` -- the
   shelve/revert/sync workflow the coordination service enforces
 
 ## Step 4 -- Check .p4config

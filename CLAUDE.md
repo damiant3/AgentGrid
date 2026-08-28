@@ -6,7 +6,7 @@ AgentGrid is a WPF desktop application (.NET 9, C#) that launches,
 embeds, and coordinates multiple Claude Code CLI terminals in a single
 window. It exists to orchestrate parallel agent sessions for the
 **Codex** project — a self-sustaining compiler, language, and operating
-system at `D:\Projects\NewRepository`. Each embedded terminal runs
+system at `D:\Projects\Cobblestone`. Each embedded terminal runs
 Claude Code against a separate workspace, enabling one human to
 supervise a fleet of agents working simultaneously.
 
@@ -42,8 +42,8 @@ handoff: shelve, record verification truth, write the handoff memory.
 - `docs/Agents/CoordinationProtocol.md` — the sidecar file protocol
   fleet agents use to request build tokens; AgentGrid implements the
   granting side
-- `D:\Projects\NewRepository\CLAUDE.md` — the Codex project's rules
-- `D:\Projects\NewRepository\docs\Agents\PerforceProcess.md` — the
+- `D:\Projects\Cobblestone\CLAUDE.md` — the Codex project's rules
+- `D:\Projects\Cobblestone\docs\Agents\PerforceProcess.md` — the
   gate dance the coordination service enforces
 
 ## Tech Stack
@@ -533,7 +533,7 @@ This project uses **Perforce**, not git.
 - **Config**: `.p4config` in project root
 
 For Perforce workflow details, read:
-`D:\Projects\NewRepository\docs\Agents\PerforceProcess.md`
+`D:\Projects\Cobblestone\docs\Agents\PerforceProcess.md`
 
 Key points:
 - `p4 edit -c <CL> <file>` before modifying any file (Perforce marks synced files read-only)

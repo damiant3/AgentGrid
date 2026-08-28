@@ -84,7 +84,7 @@ static class ContextService
         return fresh;
     }
 
-    // D:\Projects\NewRepository-blu -> D--Projects-NewRepository-blu
+    // D:\Projects\Cobblestone-blu -> D--Projects-Cobblestone-blu
     static string? TranscriptDir(string workDir)
     {
         if (string.IsNullOrWhiteSpace(workDir)) return null;
