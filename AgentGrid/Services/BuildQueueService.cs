@@ -471,21 +471,30 @@ class BuildQueueService
             catch { continue; }
 
             var (to, text) = ParseMessage(file);
-            ArchiveSent(outbox, file);
 
             if (text == null || string.IsNullOrWhiteSpace(to))
             {
+                Archive(outbox, "failed", file);
                 PostToAgent?.Invoke(sender,
                     "[AgentGrid coordinator] UNDELIVERED: a file in your outbox is not a message I can read. " +
                     "It must be JSON: { \"to\": \"<agent name>\" or \"fleet\", \"text\": \"one line\" }.");
                 continue;
             }
 
-            Deliver(sender, to!, text);
+            // sent/ is the SENDER'S DELIVERY RECEIPT, which the protocol tells
+            // agents to check instead of trusting that writing the file was
+            // enough -- the failure it exists for is a sender who believes they
+            // answered and did not. So only a message that actually reached a
+            // mailbox may land there. This used to archive before the parse and
+            // before delivery, which put a message with a typo'd recipient in
+            // sent/ and made the one check agents are told to trust say yes to a
+            // message nobody ever received. Undeliverable goes to failed/ rather
+            // than staying put, or it is re-read and re-refused every tick.
+            Archive(outbox, Deliver(sender, to!, text) ? "sent" : "failed", file);
         }
     }
 
-    void Deliver(string sender, string to, string text)
+    bool Deliver(string sender, string to, string text)
     {
         bool broadcast = to.Trim().Equals("fleet", StringComparison.OrdinalIgnoreCase)
                       || to.Trim().Equals("all", StringComparison.OrdinalIgnoreCase);
@@ -503,7 +512,7 @@ class BuildQueueService
             PostToAgent?.Invoke(sender,
                 $"[AgentGrid coordinator] UNDELIVERED: no agent named '{to}' in this fleet. " +
                 $"Known agents: {known}. Use one of those, or \"fleet\" for everyone.");
-            return;
+            return false;
         }
 
         var at = DateTime.Now;
@@ -512,6 +521,8 @@ class BuildQueueService
             WriteInbox(recipientDir, sender, at, text);
             PostToAgent?.Invoke(name, $"[fleet message from {sender}] {text}");
         }
+
+        return true;
     }
 
     // The inbox copy is the durable half of the delivery: a terminal that is
@@ -531,13 +542,13 @@ class BuildQueueService
         catch { }
     }
 
-    static void ArchiveSent(string outbox, string file)
+    static void Archive(string outbox, string folder, string file)
     {
         try
         {
-            var sent = Path.Combine(outbox, "sent");
-            Directory.CreateDirectory(sent);
-            File.Move(file, Path.Combine(sent, Path.GetFileName(file)), overwrite: true);
+            var dest = Path.Combine(outbox, folder);
+            Directory.CreateDirectory(dest);
+            File.Move(file, Path.Combine(dest, Path.GetFileName(file)), overwrite: true);
         }
         catch { TryDelete(file); }
     }

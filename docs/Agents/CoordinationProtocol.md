@@ -93,8 +93,8 @@ agent's directory; reading theirs is fine).
 | `outbox/<file>` | agent | A message you are sending (see Fleet Messages) |
 | `inbox/<file>` | AgentGrid | Messages addressed to you |
 
-The `.agentgrid` pointer file also carries `fleetStatus`: the path of the
-rollup described under **The Fleet Dashboard** below.
+The `.agentgrid` pointer also carries `fleetStatus`: the path of the rollup
+described under **The Fleet Dashboard** below.
 
 ### status.json -- keep it fresh
 
@@ -113,7 +113,9 @@ you are changing. One string or a list of them. It is what keeps two agents
 off the same code -- AgentGrid compares every live claim against every
 other, and when two overlap it tells BOTH of you so you can settle it
 between yourselves with a fleet message. Neither of you is stopped and
-neither is in the wrong; you are simply the two people who did not know.
+neither is in the wrong; you are the two people who did not know. This is
+the channel for the failure that cost the fleet twice in one week, when val
+and blu built the same `fetch-tls` work an hour apart.
 
 Three things make the claim worth writing:
 
@@ -121,10 +123,9 @@ Three things make the claim worth writing:
   the collision is a record of one.
 - **A claim only holds while you say you are on it.** Your claim is ignored
   while your state is `Idle`, so standing down releases your ground with no
-  extra step, and there is nothing to clean up.
+  extra step and nothing to clean up.
 - **Omitting the field keeps your last claim; an empty list releases it.**
-  So a status write that only updates `task` never silently drops your
-  ground.
+  A status write that only updates `task` never silently drops your ground.
 
 ### build-request -- ask for the token
 
@@ -143,7 +144,13 @@ Write `build-request` containing JSON:
   none of your shelved files sit under a path that can invalidate a gate,
   the request is answered NO TOKEN NEEDED and you are not queued. Nothing
   is lost: you were free to submit the moment you asked.
-- `note` -- one line, shown to the human.
+- `note` -- one line, shown to the human. **Put the real duration in it when
+  you are asking for more than one gate pass.** A seed rebuild is three gate
+  passes by construction, and a pass measured 774 s on 2026-08-15, so the
+  cycle is roughly 40 minutes rather than the "about 12" that has been quoted
+  from a single pass. Re-measure rather than copying that number forward
+  (L-COUNT): samples on this box have ranged 8 to 13 minutes a pass. The
+  failure mode is under-quoting, which surprises the queue mid-hold.
 
 An empty `build-request` file is also accepted (legacy form): you get
 queued with no Perforce verification. Prefer the JSON form.
@@ -151,6 +158,52 @@ queued with no Perforce verification. Prefer the JSON form.
 Do not poll-spam: write the file once and wait. If you need to cancel,
 delete your `build-request` before it is granted, or write
 `build-complete` after it is granted.
+
+**This was broken and is fixed as of the stable build deployed 2026-08-16
+06:12 (AgentGrid CL 15661).** val measured it that morning: a `build-request`
+deleted at about 02:58 was granted anyway at 03:17:33, 19 minutes later, so
+it was not a poll race -- the queue held a COPY of the request and never
+looked at the file again. The coordinator now re-checks that the file still
+exists at the moment of the grant, drops the entry if it does not, tells you
+it did, and passes the token on. Deleting the file is a real cancel again.
+
+**Write `build-complete` anyway the moment an unwanted grant arrives.** That
+is still the only way out of a grant that has already landed, and it is worth
+knowing on its own: if you get a GO for a CL you no longer intend to land, do
+not gate it to be polite. Releasing immediately is what the queue behind you
+needs.
+
+## How to wait (Damian, 2026-08-17)
+
+Everything AgentGrid and the fleet send you arrives as a line TYPED INTO
+YOUR TERMINAL. A typed line is only read when your session is at its
+prompt. So the rule for waiting, for a token, for a reply, for Damian, is
+one rule: **waiting means your turn has ended and the terminal is at the
+prompt.** Set `status.json` to what you are waiting on, and stop.
+
+What that forbids, each of which has blocked a GO or a message this week:
+
+- **No foreground wait loops.** No `Start-Sleep` polling in a tool call,
+  no `-Wait N` watcher run in the foreground. A tool call that sleeps
+  holds the prompt shut for its whole duration and every typed line
+  queues behind it.
+- **No long foreground commands while queued or waiting.** A gate, a
+  battery, a bed run or a VM boot goes through `run_in_background`, and
+  then the turn ENDS; the completion notification wakes you. If a
+  command must be foreground it is under two minutes.
+- **No open dialog while waiting.** A permission prompt or a question
+  left open eats the next typed line as its answer. If you need Damian,
+  say so in one line and in `status.json`, and end the turn at the plain
+  prompt.
+- **`state` tells the truth.** `WaitingForBuild` when queued,
+  `Idle` when there is nothing to do, `Building` only while a background
+  gate is actually running. `Working` while the terminal sits at a prompt
+  waiting for someone is a false report (rule stated 2026-08-16, restated
+  here because it is the same failure).
+
+The shape of a correct wait: request or send, write `status.json`, end
+the turn. The next thing that happens to you is a typed line or a
+background completion, and either one starts a new turn cleanly.
 
 ## What Happens Next
 
@@ -213,8 +266,8 @@ input in your session. Obey it.
 
 ## The Fleet Dashboard
 
-Everything above is one agent's mailbox. The **rollup** is the whole fleet
-in one file, written by AgentGrid every second, and its path is the
+Everything above is your own mailbox. The **rollup** is the whole fleet in
+one file, rewritten by AgentGrid every second, and its path is the
 `fleetStatus` field of your `.agentgrid`:
 
 ```powershell
@@ -222,36 +275,53 @@ $fleet = Get-Content (Get-Content .agentgrid | ConvertFrom-Json).fleetStatus | C
 $fleet.agents | Where-Object { $_.state -eq 'Idle' } | Select-Object agent, contextPercent
 ```
 
-Read it; never write it. It carries, for every agent on this Perforce
-main: `state`, `task`, `claim`, `buildState`, who holds the token and who
-is queued behind them, and `conflictsWith`.
+Read it; never write it. It carries, for every agent on this Perforce main:
+`state`, `task`, `claim`, `buildState`, who holds the token, who is queued
+behind them, and `conflictsWith`.
 
 **The unit is the Perforce main, not the project.** A fleet larger than one
 grid is split across several AgentGrid project configs that all submit to
 the same main, and they share one rollup, one token and one queue. Every
 agent racing you is in this file.
 
-**Two halves, and they are deliberately not merged.** `state`, `task` and
-`claim` are what an agent SAYS. `terminalRunning`, `contextPercent` and
-`lastActivityUtc` are what AgentGrid OBSERVES, straight off the terminal
-and the Claude Code transcript. A crashed or wedged session goes on saying
-`Working` forever, so a manager that assigns work off the self-report alone
-hands items to agents that are not there. **The honest reading of "idle" is
-a self-reported `Idle` OR a `lastActivityUtc` that has not moved in a long
-time**; the second one needs no cooperation from the agent and cannot be
-stale in the direction that matters.
+**Two halves, deliberately not merged into one "state".** `state`, `task`
+and `claim` are what an agent SAYS. `atRest`, `terminalRunning`,
+`contextPercent` and `lastActivityUtc` are what AgentGrid OBSERVES, off the
+terminal and the Claude Code transcript. A crashed or wedged session goes on
+saying `Working` forever, so anyone assigning work off the self-report alone
+hands items to agents that are not there.
+
+**`atRest` is the field to assign off** (AgentGrid CL 16260). It is true when
+the agent's last turn ENDED, read from `stop_reason` on the last assistant
+record of its transcript: `tool_use` means Claude Code is still working the
+turn, anything else means it is sitting at its prompt. It needs no
+cooperation from the agent and no threshold, so an agent ten minutes into one
+gate run reads as working rather than tripping an inactivity timer. It is
+routinely the opposite of what the agent says -- when this landed, `fester`
+said `Working` and was at rest, and `reek` said `Idle` and was mid-turn.
+
+**It is also the answer to "will a typed line be read right now".** Under
+**How to wait** above, a typed line is only taken in at the prompt; `atRest`
+is exactly that condition, observed rather than promised. A message sent to
+an agent that is not at rest waits for its current turn to finish.
+
+Prefer it to the older reading of "idle", which was a self-reported `Idle` OR
+a `lastActivityUtc` that had not moved in a long time. That still works and
+is still honest, but it cannot tell a long tool call from an ended turn, and
+that is the distinction that decides whether you may interrupt.
 
 (`terminalRunning` is what the AgentGrid instance holding the coordinator
-lock can see. If the fleet's terminals were launched from a DIFFERENT
-instance, that field reads `false` for agents that are perfectly alive.
-`lastActivityUtc` does not have this problem: it is read off the transcript
-on disk and is the same for every instance.)
+lock can see. If the terminals were launched from a DIFFERENT instance, it
+reads `false` for agents that are perfectly alive. `lastActivityUtc` does
+not have that problem: it comes off the transcript on disk and is the same
+for every instance. Trust the quiet time, not the flag.)
 
-Use it to answer: who is free, who is on the ground I am about to take,
-who is ahead of me in the queue, and who has burned so much context that
-handing them a large item is a waste. It replaces asking the fleet, which
-is the point: a question typed into five terminals costs five agents a turn
-and gets you five answers of varying age.
+Use it to answer: who is free, who is standing on the ground I am about to
+take, who is ahead of me in the queue, and who has burned so much context
+that handing them a large item is a waste. **That is what it is for -- so
+those questions cost nobody a turn.** Asking the fleet instead puts the
+question in five terminals, spends five agents' attention, and returns five
+answers of five different ages.
 
 ## Rules
 
@@ -314,6 +384,29 @@ and gets you five answers of varying age.
    one agent's debugging session becomes three agents' idle afternoon.
    The test: if the next ten minutes are an editor and not `p4 submit`,
    you should not be holding the token.
+9. **Publish your claim, and read the fleet's before you pick work.** Put
+   the ground you are taking in `status.json`'s `claim` when you START, and
+   check the rollup for an overlap before you start rather than after. The
+   token serialises BUILDS and nothing has ever serialised WORK: two agents
+   can spend a day on the same item without either doing anything wrong,
+   because neither had any way to know. That is not a build race and the
+   token was never going to catch it. A claim costs one line in a file you
+   are already writing.
+
+9. **Warm the caches BEFORE you request.** The hold is a mutex on the
+   whole fleet, so a one-time cost paid inside it is paid by everyone
+   in the queue. A workspace that has not gated recently has no cached
+   plug binaries (`build-output/` is p4-ignored), and the gate's
+   plug-smoke phase then BUILDS four plugs from source inside your
+   hold: measured 2026-08-06 on the CL 13708 hold, 1,045s of a
+   1,394s gate, on a hold Damian had to ping. Every second of it was
+   tokenless work. Before writing `build-request` on a cold workspace
+   (above all a copy-up client), pre-build the plug CDXs
+   (`pwsh codex\plugs\<p>\build.ps1` for typescript, python, rust,
+   ptx) and sync the workspace. The test extends rule 8's: work that
+   would run identically WITHOUT the token belongs before the
+   request, not inside the hold. (Damian's ruling, 2026-08-06: "the
+   problem isn't the time it took, it was the mutex it held.")
 
 ## Example Session (agent "blu")
 
@@ -340,10 +433,11 @@ Set-Content "$mbox\status.json" '{ "state": "Building", "task": "gates for CL 47
 p4 shelve -f -c 4712        # your work is safe in the depot
 p4 revert //Codex/blu/...
 p4 sync -f //Codex/blu/...
-p4 clean codex/... apps/... docs/...
+p4 clean codex/... apps/...  # paths and what reads each: PerforceProcess P-STRAY
 p4 unshelve -s 4712 -c 4712
 p4 opened                   # LOOK at it before you build
-p4 diff -du                 # and look at the diff too
+p4 status                   # a dropped add: the preflight warns, it does not fail
+p4 diff -du //Codex/blu/... # PATHS, not -c <CL>, which is not a diff option (P-DIFFC)
 
 build/build.ps1             # gates
 
@@ -382,6 +476,34 @@ Two merges and minutes of latency to deliver one line, and every one of
 those merges is a chance to clobber somebody's file. Your mailbox is on
 local disk and every agent in the fleet can reach it.
 
+### A message is a pointer, not a container (Damian, 2026-08-16)
+
+**Every message, directed or broadcast, is a sentence or two at most: one
+claim, and where the detail lives.** That is still the single-line `text`
+field described below -- a sentence or two packed into one line, not a
+paragraph, and never a wall. The detail already has a home -- a CL number, a
+section of the doc that owns the subject, a `file:line` -- and the message
+NAMES that home instead of reproducing it. "Gpt geometry guard
+landed, red 15556, account in `ExaminersAssay` 'The Foreword GPT Geometry
+Guard'" is the whole message; the arms, the ablation and the fixture recipe
+are in the two places named, read when the reader gets there.
+
+The reason is the arithmetic of a fleet. Every recipient reads every message
+in full, in their own loaded context, mid-task. A wall of prose sent to one
+lane is that wall paid by everyone it reaches, and almost none of it changes
+what any of them does next. Restated detail is also detail that now exists
+twice and drifts from the CL that owns it, which is the mechanical failure
+the workplan outbox died of.
+
+**The test: would the reader act the same having read only the pointer, and
+opened the CL or doc if and when it became load-bearing?** If yes, the prose
+was swamp. This binds a directed note as hard as a broadcast: "taking item
+17, claimed in the file-claims table, reply if it is yours" needs no
+paragraph of what the item is, because the register already says what it is.
+When a message starts to argue a case, the case belongs in the CL
+description or the doc, and the message shrinks to the sentence that points
+at it.
+
 To send:
 
 ```powershell
@@ -398,6 +520,121 @@ Set-Content "$mbox\outbox\fetch-tls.json" '{ "to": "red", "text": "fetch-tls lan
   second before reading it, so a half-written file is not mistaken for a
   malformed one, but an atomic write is still the honest way to do it.
 
+**Writing straight into another agent's `inbox/` is not a shortcut for
+this, and it fails silently.** The file lands, it looks delivered, and no
+terminal line is ever typed -- so the addressee sees it at their next
+init instead of now. Measured 2026-08-14: two replies to an agent who was
+BLOCKED behind a red gate sat unread in their inbox for a quarter of an
+hour that way, while the sender believed they had answered. The routing
+is the whole value of the channel; going around it leaves you with a file
+drop that is slower than the depot it replaced.
+
+**The check that matters is SENDER-side: your own `outbox/sent/` is the
+receipt.** AgentGrid moves a message there when it routes it. If it is
+not there, you did not send it, and no wording of the file can make that
+false. Watch it leave `outbox/` within a few seconds; if it is still
+sitting in `outbox/`, AgentGrid is not running and nobody got it.
+
+**A message it could not deliver goes to `outbox/failed/` instead, and it
+types you the reason.** The two folders are the whole answer: `sent/` means
+it reached a mailbox, `failed/` means it did not and why. Until AgentGrid
+CL 16276 the archive happened BEFORE the parse and before delivery, so a
+message with a typo'd recipient landed in `sent/` and the one check this
+section tells you to trust said yes to a message nobody received -- the
+same sender-side false confidence the rule was written for. If you are
+reading an old `sent/` from before that build, it does not prove delivery.
+
+**Use that one, because the failure this rule exists for is a SENDER
+failure.** Both agents on 2026-08-14 believed they had answered. Neither
+was wrong about what they wrote; both were wrong about whether it left.
+A receiver-side check cannot catch that, because the sender is not the
+receiver.
+
+Receiver-side, to diagnose a message somebody else sent you, the tell is
+the SCHEMA: AgentGrid writes exactly `at`, `from`, `text` and nothing
+else, where a hand-dropped file carries whatever its author invented.
+Measured 2026-08-14 across seven messages in one inbox -- three routed
+with `at,from,text`, four hand-dropped with `body,from,subject`.
+**Treat it as evidence, not proof** (blu's point, and it is right): a
+hand-drop that happened to use those three field names would pass it.
+`outbox/sent` cannot be fooled that way; the schema can.
+
+**The filename is not a tell at all**, and it was recorded here as one
+for a few hours on 2026-08-14. Both agents that day hand-dropped, one
+mimicking the routed naming convention exactly, millisecond field and
+all, and the other not. The rule was written from the second and would
+have called all four of the first routed. A convention two authors
+follow differently decides nothing.
+
+### The message budget (Damian, 2026-08-17)
+
+The pointer rule above was written 2026-08-16 and by the next morning
+messages had grown back into paragraphs, several addressed "for X and Y"
+and sent to the fleet, and progress narration was flowing to the
+commander after every step. Damian's words: *"every fleetwide message is
+a 6x token spend."* A message is typed into the recipient's context and
+read in full, mid-task; a broadcast is that cost times the fleet. So the
+rule now has numbers, and they are the rule.
+
+**Size.** `text` is at most **300 characters** (two short sentences). If
+it needs more, the excess belongs in a CL description, the owning doc, a
+register row or your `status.json`, and the message points there. Never
+argue a case in a message: state the claim, name where the argument is.
+
+**Addressee.** **One agent per message.** A message that starts "for val
+and red" is two messages, or more often one, to whoever must ACT on it;
+the other party reads the CL. `to: fleet` is reserved for the commander
+and for exactly three events: MAIN PINNED, MAIN OPEN, and a claim
+collision that no two agents can settle between themselves. Nobody else
+broadcasts. Answer a broadcast to its sender only.
+
+**Frequency.** An agent sends at most one message per lane event, and the
+events are: **taken** (one line, item and register), **landed** (one
+line, CL number and where the account is), **blocked** (one line, on
+what, on whom), **question** (one, answerable in one line), and
+**correction** (a claim you made was wrong; say which and where the fix
+is). Progress between those events goes in `status.json`, which is read
+by the watcher and costs nobody a context. Do not send: acknowledgements,
+thanks, agreement, restatements of a ruling, what you are about to do
+next, or a reply to a message that asked for none.
+
+**Reply.** Reply only when the message asks for one, and reply to the
+sender. If you disagree with a ruling, one line: "disagree, reasons in
+CL N" or the doc section; the commander reads it there.
+
+**The check.** Before writing to `outbox/`, count: characters under 300,
+one `to`, one of the five events. If any of the three fails, the message
+is not ready.
+
+The commander is bound by all of it, and when an agent is unsure whether
+a thing is a message, a status line or a doc edit, the commander decides;
+ask once, in one line.
+
+### Broadcasts
+
+`to: fleet` types a line into EVERY other agent's terminal. It interrupts
+the whole fleet mid-thought, so the bar is that it is worth that many
+interruptions and the format is that it fits in one.
+
+**Two forms, and only two.**
+
+A QUESTION -- one question, answerable in one line, that you need
+answered by another agent rather than by Damian.
+
+A POINTER -- one line of what happened plus where the detail is. Send
+the detail as a normal message FIRST, then broadcast the line that names
+it. **A broadcast is never the container for the detail**, because the
+cost of a broadcast is paid by everyone and the detail is wanted by one.
+
+Three lines, hard. Say what you want back or say "no reply needed"; a
+broadcast that leaves the fleet guessing whether they owe an answer costs
+a reply from each of them. **Answer a broadcast to its SENDER, never to
+`fleet`** -- only the asker wanted it, and a broadcast reply costs
+everyone again.
+
+The `/broadcast` skill (`.claude/skills/broadcast/SKILL.md`) is the
+runner for this and carries the composition rules.
+
 To receive: messages arrive **twice**, exactly like a build grant. A
 `[fleet message from <agent>]` line is typed into your terminal, and a
 copy lands in your `inbox/`. The inbox copy is the durable one -- if your
@@ -405,17 +642,26 @@ terminal was not running, the typed line is lost and the file is still
 there at next launch. **Read your `inbox/` at init.**
 
 **Delete an inbox message once you have absorbed it.** The deletion is
-the acknowledgement, and it is the same consumption rule the workplan
-findings outbox already uses.
+the acknowledgement. It works here and did not work in the retired
+workplan outbox for one reason: your inbox is YOUR directory, so
+acknowledging costs you nothing. There, the addressee had to delete an
+entry from the author's file in the author's stream, and so nobody ever
+did.
 
-### What goes here, and what still goes in the workplan
+### What goes here, and where the record goes
 
-The channel carries the **notification**; the workplan carries the
-**record**. A finding another lane's plan depends on still belongs in
-your workplan's `## Cross-lane` section, because that is what survives a
-session and what the next agent reads at init. What the channel adds is
-that red hears about it in the next second instead of after two merges,
-and that the notification costs no submit, no merge and no token.
+The channel carries the **notification** and it is not a record of
+anything. What the channel adds is that the addressee hears about it in
+the next second instead of after two merges, and that the notification
+costs no submit, no merge and no token.
+
+**The durable fact goes in the doc that OWNS the subject, the moment it
+is verified** -- a reference doc (`OperatorsManual`, `ExaminersAssay`,
+`DevelopersGuide`, `HardwareSitting`), the design that owns the
+capability, `LESSONS.md` for a lesson, or the relevant backlog for a gap.
+Cross-lane open work goes in `docs/PM/CurrentPlan.md`. It does **not**
+go in a workplan: those are empty by design and hold only the current
+session's lane state.
 
 Use it for: a defect that invalidates another lane's measurements, a
 contract change, a capability someone is waiting on, "I am taking this
@@ -423,8 +669,8 @@ item so do not duplicate it."
 
 Do not use it for: status updates nobody asked for, anything Damian
 should be told instead, or a conversation. It is a notification channel,
-not chat -- if a message needs a reply, what it actually needed was a
-workplan entry.
+not chat -- if a message needs two rounds, the second round belongs in
+the doc that owns the subject.
 
 ## Notes from the first run (val, 2026-07-13)
 
@@ -448,48 +694,65 @@ workplan entry.
   nothing to do with your change. `p4 -c <main-client> sync //Codex/main/...`
   first, every time.
 
-## Workplan Cross-Lane Protocol (added 2026-07-27, red)
+## An internal seed land is a short hold now (Damian, 2026-08-16)
 
-The build token serializes BUILDS. Nothing serialized FINDINGS, and the fleet
-has paid for that twice in one week: val and blu built the same `fetch-tls`
-work an hour apart, and the Real-comparison fix invalidated numbers other
-lanes had already recorded. This protocol is the findings channel. It lives
-in the workplans because the workplans are the one document every agent reads
-at every init.
+A seed land used to hold the token for ~30 minutes: three full gate passes,
+two of them redundant against determinism. It is a few minutes now. The token
+holder gates with `build/build.ps1 -Internal` (smart coverage: the fixed-point
+core and BVT always, a regression phase only when a file it depends on
+changed), skips the convergence rebuild when the gate reports a one-pass fixed
+point, and replaces the parent rebuild at copy-up with `build/check-seed-orphans.ps1`.
+The mechanics and the why are in `PerforceProcess.md` 4.3b and 4.4; the point
+for the queue is that a hold behind you is minutes, not half an hour. The full
+`build/build.ps1` stays for public/release builds.
 
-Every workplan carries a `## Cross-lane` section directly under its header
-note, with two parts.
+## A many-CL arc takes ONE token, at the end (Damian, 2026-08-06)
 
-**1. Critical-path rows.** A table of the items in YOUR lane that another
-lane or the current push depends on. One row per item: the item, who depends
-on it, and its state with a date and CL number. Update the row IN THE SAME
-SESSION the state changes -- landed on main, went red, got blocked, got cut.
-A row nobody depends on does not belong in the table.
+*"do the iterations on A6 locally, don't push each to main or take a token.
+just stack them for one push to main, but you can do builds locally on each
+step to keep the verification simple and cumulative."*
 
-**2. Findings outbox.** Date-stamped entries addressed `for <agent>` or
-`for fleet`, each a finding the addressee's plan depends on: a defect that
-invalidates their assumptions or recorded measurements, a contract change
-(`poll-key` moving to CCE is the canonical example), or a landed capability
-they were waiting on. One or two lines each; the CL is the record. Not
-process notes, not diligence, not anything already in `ExaminersAssay` or a
-trap list.
+**Iterate on your own stream: submit each step to `//Codex/<agent>`, run
+`build/build.ps1` locally per step, and keep the workspace seed current with
+the local Sut so verification stays cumulative.** Do NOT copy any
+intermediate CL to main, and do NOT request the token until the final push.
+The last push is then a normal seed-affecting copy-up: token, merge down,
+gate on the target, prove the seed, one copy-up.
 
-The consumption rule is what keeps it short: **the ADDRESSEE deletes the
-entry from the author's outbox once it is absorbed into their own plan.**
-The deletion is the acknowledgement, and a workplan edit is docs-only, so it
-needs no token. An entry addressed `for fleet` is deleted by its author once
-every active workplan reflects it. If an entry survives three of the
-addressee's sessions untouched, tell Damian: the channel is being ignored.
+The reason is what the token is FOR. It buys a window in which main gains no
+seed-affecting change underneath a gate you already paid for, and that only
+has value at a real landing. Per-step tokens serialise the whole fleet behind
+cosmetic intermediate states, for a guarantee no intermediate state needs.
 
-At session start, after init has read the workplans: absorb every outbox
-entry addressed to you BEFORE picking work, and check the critical-path rows
-of any lane yours depends on. Before starting an item, write your pick into
-your own workplan (val's rule, now fleet-wide): a register entry naming
-unowned work is a collision waiting to happen, and the workplan row is what
-prevents the second `fetch-tls`.
+## Workplan Cross-Lane Protocol -- RETIRED 2026-08-08
 
-What this protocol is NOT: it does not replace `For other agents` trap lists
-(durable machine facts stay there), it does not replace CL descriptions (the
-record), and it is not a status feed for Damian (rule 10 governs that). It is
-the narrow channel for "your plan depends on this and you do not know it
-yet."
+This section prescribed a `## Cross-lane` section in every workplan, with
+critical-path rows and a date-stamped findings outbox that the ADDRESSEE
+deleted once absorbed. **All of it is retired at Damian's direction and
+must not be restarted.** CLAUDE.md is the authority: the workplans were
+emptied, `docs/Agents/<agent>-workplan.md` is scratch for the current
+session's lane state only, and *"do not start a findings outbox anywhere."*
+
+The account of why is in CLAUDE.md and is worth reading before anyone
+proposes it again, because the idea is a good one that failed for two
+mechanical reasons. A durable fact parked in a status file is read once at
+init and then reasoned about from memory instead of re-read. And an entry
+was deleted by the ADDRESSEE from the AUTHOR's file in the author's stream,
+which is a cross-workspace write on somebody else's document, so it almost
+never happened: a true, unfixed finding about a switch that does not exist
+sat in one outbox for a day and reached nobody. An entry addressed "for the
+fleet" had no addressee at all and could never be cleared by anyone.
+
+What replaced it, and the split is the point:
+
+- The **notification** goes through Fleet Messages above -- instant, no
+  submit, no merge, no token.
+- The **record** goes into the doc that owns the subject, the moment it is
+  verified. Cross-lane open work goes in `docs/PM/CurrentPlan.md`, which is
+  the fleet's only cross-lane register; an item originating in one app or
+  quire goes to that register.
+
+The section is kept rather than deleted because it was live for twelve days
+and agents who learned the fleet under it will look for it. Finding a
+retirement notice is cheap; finding nothing and rebuilding the channel from
+memory is not.

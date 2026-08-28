@@ -183,6 +183,13 @@ Three things to keep true:
   makes an agent write the file atomically, and a torn read parses as
   malformed -- which the sender is then told, for a message that was
   fine.
+- **`outbox/sent/` is a DELIVERY receipt and the protocol sells it to
+  agents as one**, so only a message that reached a mailbox may be moved
+  there; anything undeliverable goes to `outbox/failed/`. The archive used
+  to happen before the parse and before `Deliver`, which put a message with
+  a typo'd recipient in `sent/` -- and the one check the doc tells senders
+  to trust then said yes to a message nobody received. Undeliverable must
+  still LEAVE `outbox/`, or it is re-read and re-refused every tick.
 
 `EnsureSidecarDirs` writes a `.agentgrid` pointer file into each agent
 workspace root so agents can discover their mailbox (it carries the
@@ -304,6 +311,16 @@ mouth: Claude Code keeps a JSONL transcript per workspace under
 `%USERPROFILE%\.claude\projects\<mangled-workdir>\`, and the last assistant
 record's `usage` (its three INPUT fields summed) IS the context that turn
 carried. No estimate, no `/context` round trip, no cooperation from the agent.
+
+The same record answers a second question at no extra cost: `stop_reason`
+says whether that turn ENDED. `tool_use` means Claude Code is still working
+it; anything else means the agent is sitting at its prompt. That is the
+`SEEN` column on the dashboard and `atRest` in the rollup, and it is the
+signal a manager assigns work off -- it needs no cooperation from the agent
+and, unlike an inactivity timer, no threshold, so a ten minute gate run
+still reads as working. `SEEN` and `TERM` stay separate columns: `TERM` is
+only what THIS instance can see and an observer reads every terminal down,
+so folding them would let a false `down` hide a true `at rest`.
 
 Two things to keep true:
 
